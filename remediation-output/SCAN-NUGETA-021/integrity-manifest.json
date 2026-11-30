@@ -1,0 +1,98 @@
+{
+  "schemaVersion": "GCAC-PH2-MANIFEST-1.0",
+  "runId": "09beeb7b-2308-4ed4-80a3-5f723ea0b259",
+  "findingId": "SCAN-NUGETA-021",
+  "applicationId": "APP-E2E-001",
+  "createdAt": "2026-11-22T10:26:03.699Z",
+  "evidenceWriterInterface": "LocalTamperDetectableEvidenceWriter",
+  "storageGuarantee": "LOCAL_TAMPER_DETECTION_ONLY_NOT_IMMUTABLE_WORM",
+  "cryptographicallySigned": false,
+  "chainSummary": {
+    "eventCount": 10,
+    "headHash": "89b6c8bf6d67258fee34a5d19a4c05a239e569bfacf30f288b359f45ecf1ded1",
+    "tailHash": "009639d23ca3cc6bf884e54e3502d782b0c110f2c770fd9eceb7a0f8dde47f9c"
+  },
+  "artifacts": {
+    "agent-execution-trace.log": {
+      "sha256": "c1b91f5381c8025cf7d844acf52b9ca24bba135aff5386a342d413d4ad2134a0",
+      "sizeBytes": 3048
+    },
+    "approval-record.json": {
+      "sha256": "097f25fa0f7edd74a70600da382b1404bff9e81da75dd0bed26616df9716f820",
+      "sizeBytes": 1161
+    },
+    "baseline-validation.json": {
+      "sha256": "4271efd5f6e25cffa0632c744a14669af40b3941b73c38a3f3e46ee5662355de",
+      "sizeBytes": 417920
+    },
+    "changes.patch": {
+      "sha256": "5e7fc7418a516fd9d948d3a45aff4eb72d67106c5ce10467bfa1f1aa47ddb501",
+      "sizeBytes": 532
+    },
+    "classification.json": {
+      "sha256": "bc34bd3bccbfa10f2605d71931c2665726af661e9ec3fccf54930336282fdf8c",
+      "sizeBytes": 2125
+    },
+    "events-chain.jsonl": {
+      "sha256": "9247b28386013feedf92c74974adae270e1b1f199840c8ab0bb93e8b92c07f19",
+      "sizeBytes": 4247
+    },
+    "evidence-record.json": {
+      "sha256": "835f5b899dc6d584870f6f85792ee23f4fb8d9f3dd84f9a8aa08891a0507659a",
+      "sizeBytes": 12588
+    },
+    "finding-context.json": {
+      "sha256": "8b2a709a289e2a7c722400af5ecfd7a13b33765502eed477655bb482ec180a55",
+      "sizeBytes": 846
+    },
+    "finding.json": {
+      "sha256": "35e13e00001a1f6d67205a864995a2f101f1d4ba6049302ef692176c0eeb9d73",
+      "sizeBytes": 1652
+    },
+    "rca.json": {
+      "sha256": "d9f97f4281683e600dbd527e0f6fe53c1f03a75a8f49106d61e66284ad7a8865",
+      "sizeBytes": 944
+    },
+    "re-scan-verification.json": {
+      "sha256": "bbb5105d6b95c3dca28bc4546e3dcb7bac902162c51b5b252d66b689cee32084",
+      "sizeBytes": 2367
+    },
+    "remediation-decision.json": {
+      "sha256": "653a6038493ce34c35a3c4f70ad81ecefc7c5e2dc049476f58d26cf86d733538",
+      "sizeBytes": 1574
+    },
+    "remediation-report.md": {
+      "sha256": "cd54ef441247acde84f83cdfe1100c4e56e7482fb56baa7f7b6771c0f92313c9",
+      "sizeBytes": 215456
+    },
+    "run-state.json": {
+      "sha256": "65e1b3bba97b956a4c0159d3ce7f312226c950dac74c5def8510d1cadb3f42c1",
+      "sizeBytes": 1313449
+    },
+    "sandbox-execution.json": {
+      "sha256": "5d09f8ce9ae24bbb84611bfadae61d25ca5f6fce056dd5a488ccfa1e26915e90",
+      "sizeBytes": 3478
+    },
+    "sbom.cdx.json": {
+      "sha256": "6115eb75faa183f13ea801dacae1c65a90a1737fc37e95e710a0ddea84841495",
+      "sizeBytes": 3751
+    },
+    "scope-verification.json": {
+      "sha256": "08e9e53878280feb48edd7ed00287bae00995404403c7d9800bfe286b0877c28",
+      "sizeBytes": 1152
+    },
+    "security-review.json": {
+      "sha256": "23037881c8b527c40172a81acfbe3f7db9ee78270582d76b9aa3f8d3ce79d9dd",
+      "sizeBytes": 4433
+    },
+    "source-to-sink.json": {
+      "sha256": "c0227edad38e6354e8978fcc0ba9faf8701bd569c12fce39827256c0c2ddc430",
+      "sizeBytes": 1394
+    },
+    "validation.json": {
+      "sha256": "34fe47a3d1c263a55120c8cbd7fee2f8cd9dab5c0a2433a952771f59c0d2ac00",
+      "sizeBytes": 421530
+    }
+  },
+  "manifestSha256": "8c4c423f31d7dddc3e8a8e3ed3fe954c97010298b41dbd0c0ca4df520d36da25"
+}

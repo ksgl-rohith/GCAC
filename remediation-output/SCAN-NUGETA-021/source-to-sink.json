@@ -1,0 +1,30 @@
+{
+  "vulnerabilityType": "DEPENDENCY_VULNERABILITY",
+  "executionEvidence": null,
+  "analysisMethod": "DETERMINISTIC_SOURCE_SINK_HEURISTIC",
+  "formalTaintProofSupplied": false,
+  "formalTaintNotice": "Heuristic AST-free static source/sink trace on target file; not a formal whole-program taint proof.",
+  "untrustedSource": {
+    "symbol": "Unresolved (inspect method parameters)",
+    "file": "tests/GcasE2ETestApi.Tests/GcasE2ETestApi.Tests.csproj",
+    "line": 1,
+    "snippet": "<Project Sdk=\"Microsoft.NET.Sdk\">"
+  },
+  "dataPropagationEvidence": [],
+  "dangerousSink": {
+    "file": "tests/GcasE2ETestApi.Tests/GcasE2ETestApi.Tests.csproj",
+    "line": 1,
+    "snippet": "<Project Sdk=\"Microsoft.NET.Sdk\">"
+  },
+  "missingValidationOrEncoding": "Missing explicit validation/encoding/parameterization verified along candidate path.",
+  "affectedFile": "tests/GcasE2ETestApi.Tests/GcasE2ETestApi.Tests.csproj",
+  "affectedFunction": "UnknownMethod",
+  "affectedLines": "Line 1",
+  "proposedRemediation": "Update the dependency to a secure version of SQLitePCLRaw.lib.e_sqlite3 that does not contain known vulnerabilities.",
+  "baselineTestEvidence": {
+    "status": "PASS",
+    "command": "dotnet test --no-restore --nologo -v normal --logger trx --results-directory /sandbox-out",
+    "exitCode": 0,
+    "summary": "PASS — Tests passed (1/1) via local-container, Exit Code: 0"
+  }
+}

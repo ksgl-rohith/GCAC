@@ -107,11 +107,11 @@ test('request deadline and cancellation dispose the transport before accepting a
         return req;
     });
     const url = new URL('http://127.0.0.1:11434/api/tags');
-    await assert.rejects(requestJson(url, { timeout: 10 }), /timed out/);
+    await assert.rejects(requestJson(url, { timeout: 10 }), /timed out after 10 ms/);
     const token = createRunCancellation();
     const pending = requestJson(url, { cancellationToken: token });
     token.cancel();
-    await assert.rejects(pending, /cancelled/);
+    await assert.rejects(pending, /^Error: Provider request cancelled$/);
 });
 test('provider configuration obtains the API key through a masked native prompt and only persists it to SecretStorage', async () => {
     const saved = new Map();
@@ -243,4 +243,19 @@ test('provider picker grants only the selected Gemini repository and stores its 
     assert.deepEqual(host.selection(), { id: 'gemini', model: 'test-model' });
     assert.deepEqual([...saved.keys()], ['gcac.gemini.key']);
     await assert.rejects(host.client(host.selection(), '/other').getAvailableModels(), /policy prohibits/);
+});
+
+test('workspace provider choices migrate independently and scanner review can be disabled', async () => {
+    const legacy = { id: 'ollama', model: 'legacy' };
+    const state = new Map([['gcac.provider', legacy]]);
+    const host = new ProviderHost({ window: { showQuickPick: items => items[0] } }, {
+        workspaceState: { get: k => state.get(k), update: (k,v) => state.set(k,v) }
+    });
+    assert.deepEqual(host.selection('scanner'), legacy);
+    await host.configure('/repo');
+    assert.equal(host.selection().id, 'copilot');
+    assert.deepEqual(host.selection('scanner'), legacy);
+    await host.configure('/repo', 'scanner');
+    assert.equal(host.selection('scanner').id, 'none');
+    assert.equal(host.selection().id, 'copilot');
 });

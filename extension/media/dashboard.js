@@ -13,6 +13,25 @@
         });
     }
 
+    function summarizeTokenUsage(requests) {
+        const summary = {
+            reported: { input: null, output: null },
+            estimated: { input: null, output: null },
+            unavailable: 0
+        };
+        for (const request of requests) {
+            const totals = request.usageSource === 'estimated' ? summary.estimated : summary.reported;
+            const input = request.usage?.prompt_tokens;
+            const output = request.usage?.completion_tokens;
+            const hasInput = Number.isSafeInteger(input) && input >= 0;
+            const hasOutput = Number.isSafeInteger(output) && output >= 0;
+            if (hasInput) totals.input = (totals.input ?? 0) + input;
+            if (hasOutput) totals.output = (totals.output ?? 0) + output;
+            if (!hasInput || !hasOutput) summary.unavailable++;
+        }
+        return summary;
+    }
+
     function aggregateActivityTrend(data) {
         if (!Array.isArray(data) || data.length === 0) {
             return { labels: [], totalCounts: [], remediatedCounts: [] };
@@ -270,15 +289,36 @@
         };
     }
 
+    function applyProgressSnapshot(details, event) {
+        if (!Array.isArray(event.stages) || !event.stages.length) return details;
+        const prior = details.stages || [];
+        return {
+            ...details,
+            stages: event.stages.map(stage => ({ ...prior.find(previous => previous.id === stage.id), ...stage }))
+        };
+    }
+
+    function isOlderRunDetails(current, incoming) {
+        if (!current?.runId || !incoming || current.vulnerabilityId !== incoming.vulnerabilityId) return false;
+        if (!incoming.runId || current.runId !== incoming.runId) return true;
+        const currentAttempt = Number(current.attemptNumber || 0);
+        const incomingAttempt = Number(incoming.attemptNumber || 0);
+        return incomingAttempt < currentAttempt || (incomingAttempt === currentAttempt &&
+            Number(incoming.lastAppliedSeq || 0) < Number(current.lastAppliedSeq || 0));
+    }
+
     if (typeof module !== 'undefined' && module.exports) {
         module.exports = {
+            summarizeTokenUsage,
             aggregateActivityTrend,
             computeStatusBreakdown,
             aggregateStageDurations,
             normalizeScanProgressEvent,
             formatScanHistoryEntry,
             buildRetryUiState,
-            computeTestEvidenceSummary
+            computeTestEvidenceSummary,
+            applyProgressSnapshot,
+            isOlderRunDetails
         };
     }
 
@@ -481,6 +521,8 @@
 
     const finalGateCard = document.getElementById('finalGateCard');
     const btnFinalApprove = document.getElementById('btnFinalApprove');
+    const btnFinalPublish = document.getElementById('btnFinalPublish');
+    const btnCloseLocallyAfterPublicationFailure = document.getElementById('btnCloseLocallyAfterPublicationFailure');
     const btnFinalReject = document.getElementById('btnFinalReject');
 
     const failureRecoveryCard = document.getElementById('failureRecoveryCard');
@@ -545,6 +587,7 @@
 
     // DOM Elements - Scans View & Controls
     const btnHeaderScan = document.getElementById('btnHeaderScan');
+    const btnPrepareRepository = document.getElementById('btnPrepareRepository');
     const tableSourceFilter = document.getElementById('tableSourceFilter');
     const btnStartScan = document.getElementById('btnStartScan');
     const btnCancelScan = document.getElementById('btnCancelScan');
@@ -642,6 +685,9 @@
     function initTheme() {
         const savedTheme = localStorage.getItem('gcac-theme') || 'auto';
         setTheme(savedTheme);
+        const followHost = () => { if (currentTheme === 'auto') setTheme('auto'); };
+        new MutationObserver(followHost).observe(document.body, { attributes: true, attributeFilter: ['class', 'data-vscode-theme-kind'] });
+        window.matchMedia?.('(prefers-color-scheme: dark)')?.addEventListener('change', followHost);
     }
 
     function setTheme(theme) {
@@ -652,13 +698,15 @@
         if (theme === 'auto') {
             const isVsCodeDark = document.body.classList.contains('vscode-dark') || document.body.classList.contains('vscode-high-contrast');
             const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-            effectiveTheme = (isVsCodeDark || prefersDark) ? 'dark' : 'light';
+            const isVsCodeLight = document.body.matches('.vscode-light, .vscode-high-contrast-light');
+            effectiveTheme = isVsCodeDark || (!isVsCodeLight && prefersDark) ? 'dark' : 'light';
         } else {
             effectiveTheme = theme;
         }
 
         document.documentElement.setAttribute('data-theme', effectiveTheme);
-        document.body.className = effectiveTheme === 'dark' ? 'theme-dark' : 'theme-light';
+        document.body.classList.toggle('theme-dark', effectiveTheme === 'dark');
+        document.body.classList.toggle('theme-light', effectiveTheme === 'light');
 
         // Update header switcher UI
         if (themeCurrentIcon && themeCurrentLabel) {
@@ -817,6 +865,11 @@
                 switchView('scans');
             });
         }
+
+        btnPrepareRepository?.addEventListener('click', () => {
+            const targetRepo = inputScanTargetPath?.value.trim() || currentConfig.activeRepo;
+            postToHost({ command: 'prepareRepository', targetRepo });
+        });
 
         // Dashboard Zero State Call-to-Action
         if (btnDashScanNow) {
@@ -1054,6 +1107,7 @@
         }
 
         document.getElementById('checkProvider')?.addEventListener('click', () => postToHost({ command: 'providerStatus' }));
+        document.getElementById('configureScannerProvider')?.addEventListener('click', () => postToHost({ command: 'configureScannerProvider' }));
         document.getElementById('configureProvider')?.addEventListener('click', () => postToHost({ command: 'configureProvider' }));
         document.getElementById('runProvider')?.addEventListener('click', () => {
             if (selectedVulnerability) postToHost({ command: 'runProvider', vulnerabilityId: selectedVulnerability.Vulnerability_ID });
@@ -1119,12 +1173,13 @@
         }
 
         // Stage 6 Final Gate Actions
-        if (btnFinalApprove) {
-            btnFinalApprove.addEventListener('click', () => {
-                if (!selectedVulnerability) return;
-                postToHost({ command: 'approveFinalGate', vulnerabilityId: selectedVulnerability.Vulnerability_ID });
-            });
-        }
+        const requestFinalSignOff = publicationMode => {
+            if (!selectedVulnerability || isRemediating) return;
+            postToHost({ command: 'approveFinalGate', vulnerabilityId: selectedVulnerability.Vulnerability_ID, publicationMode });
+        };
+        btnFinalApprove?.addEventListener('click', () => requestFinalSignOff('local'));
+        btnFinalPublish?.addEventListener('click', () => requestFinalSignOff('publish'));
+        btnCloseLocallyAfterPublicationFailure?.addEventListener('click', () => requestFinalSignOff('local'));
 
         if (btnFinalReject) {
             btnFinalReject.addEventListener('click', () => {
@@ -1334,7 +1389,11 @@
                 case 'CONFIG_UPDATED':
                     {
                         const provider = message.provider || {id:'copilot'};
-                        const label = provider.id === 'copilot' ? 'GitHub Copilot (default)' :
+                        const scanner = message.scannerProvider;
+                        document.getElementById('scannerProviderSelection').textContent = scanner && scanner.id !== 'none'
+                            ? [scanner.id, scanner.model, scanner.endpoint].filter(Boolean).join(' · ') : 'AI candidate review disabled';
+                        btnLaunchCopilot?.classList.toggle('u-hidden', provider.id !== 'copilot');
+                        const label = provider.id === 'copilot' ? 'GitHub Copilot · ' + (provider.model || 'Chat model selection') :
                             provider.id === 'ollama' ? 'Ollama on Extension Host loopback · ' + provider.model :
                             (provider.endpoint || ({openai: 'OpenAI', anthropic: 'Anthropic Claude', gemini: 'Google Gemini'})[provider.id] || provider.id) + ' · ' + provider.model + ' · repository permission and per-request consent required';
                         document.getElementById('providerSelection').textContent = label;
@@ -1348,6 +1407,8 @@
                         executionMode: message.executionMode || 'ENTERPRISE',
                         activeRepo: message.activeRepo || '',
                         activeRepoPath: message.activeRepoPath || '',
+                        scanTarget: message.scanTarget || '',
+                        scanTargetIsFolder: message.scanTargetIsFolder === true,
                         activeRepoContext: message.activeRepoContext || null,
                         activeCsv: message.activeCsv || '',
                         availableCsvs: message.availableCsvs || [],
@@ -1406,11 +1467,14 @@
                     if (currentDetails && currentDetails.vulnerabilityId) {
                         detailsCache.set(currentDetails.vulnerabilityId, currentDetails);
                     }
-                    if (!currentDetails || currentDetails.workflowLifecycle !== 'IN_PROGRESS') {
-                        isRemediating = false;
+                    isRemediating = currentDetails?.workflowLifecycle === 'IN_PROGRESS';
+                    if (!isRemediating) {
+                        if (headerRunIndicator) headerRunIndicator.style.display = 'none';
+                        if (navActiveRunPulse) navActiveRunPulse.style.display = 'none';
                     }
                     renderInspectorDetails(currentDetails);
                     renderDashboardMetrics();
+                    renderDashboardCharts();
                     break;
 
                 case 'RETRY_UNAVAILABLE':
@@ -1458,6 +1522,13 @@
                         renderInspectorDetails(currentDetails);
                     }
                     openCopilotModal(message.prompt, message.manualSubmissionRequired !== false);
+                    break;
+
+                case 'REPOSITORY_SETUP_STATE':
+                    if (btnPrepareRepository) {
+                        btnPrepareRepository.disabled = message.running;
+                        btnPrepareRepository.textContent = message.running ? 'Preparing…' : 'Prepare Repository';
+                    }
                     break;
 
                 case 'ACTION_FEEDBACK':
@@ -1519,10 +1590,13 @@
     // Target Context & Workspace Configuration
     // --------------------------------------------------------------------------
     function renderConfigContext() {
-        const repoBaseName = currentConfig.activeRepo ? currentConfig.activeRepo.split(/[/\\]/).filter(Boolean).pop() : 'Not Set';
+        const repoPath = currentConfig.activeRepoContext?.canonicalRepositoryPath || currentConfig.activeRepoPath || currentConfig.activeRepo;
+        const repoBaseName = repoPath?.split(/[/\\]/).filter(Boolean).pop() || 'Not Set';
         const csvBaseName = currentConfig.activeCsv ? currentConfig.activeCsv.split(/[/\\]/).filter(Boolean).pop() : 'Not Set';
         const repoCtx = currentConfig.activeRepoContext;
 
+        if (inputScanTargetPath) inputScanTargetPath.value = currentConfig.scanTarget || '';
+        updateSelectedTargetDisplay(currentConfig.scanTarget, currentConfig.scanTargetIsFolder);
         if (displayRepoName) {
             displayRepoName.textContent = currentConfig.executionMode === 'LOCAL_DEVELOPMENT' ? `${repoBaseName} [LOCAL_DEVELOPMENT]` : repoBaseName;
             displayRepoName.title = currentConfig.activeRepoPath || currentConfig.activeRepo || 'No repository selected';
@@ -1559,15 +1633,15 @@
 
         if (selectTargetCsv) {
             const list = currentConfig.availableCsvs || [];
-            let html = '';
-            if (list.length === 0 && currentConfig.activeCsv) {
+            let html = currentConfig.activeCsv ? '' : '<option value="" selected disabled>No CSV selected</option>';
+            if (currentConfig.activeCsv && !list.some(c => c.fsPath === currentConfig.activeCsv)) {
                 html += `<option value="${escapeHtml(currentConfig.activeCsv)}" selected>${escapeHtml(csvBaseName)}</option>`;
-            } else {
-                list.forEach(c => {
-                    const isSelected = c.fsPath === currentConfig.activeCsv;
-                    html += `<option value="${escapeHtml(c.fsPath)}" ${isSelected ? 'selected' : ''}>${escapeHtml(c.relPath || c.name)}</option>`;
-                });
             }
+            list.forEach(c => {
+                const isSelected = c.fsPath === currentConfig.activeCsv;
+                html += `<option value="${escapeHtml(c.fsPath)}" ${isSelected ? 'selected' : ''}>${escapeHtml(c.relPath || c.name)}</option>`;
+            });
+            selectTargetCsv.disabled = list.length === 0;
             selectTargetCsv.innerHTML = html;
         }
 
@@ -1611,8 +1685,17 @@
         if (evt.findingId && selectedVulnerability && evt.findingId !== selectedVulnerability.Vulnerability_ID) {
             return;
         }
+        if (selectedVulnerability && evt.findingId === selectedVulnerability.Vulnerability_ID &&
+            currentDetails?.vulnerabilityId !== evt.findingId) {
+            currentDetails = { vulnerabilityId: evt.findingId };
+        }
         if (currentDetails && currentDetails.runId && evt.runId && evt.runId !== currentDetails.runId && evt.type !== 'RUN_STARTED') {
             return;
+        }
+        if (evt.type === 'RUN_STARTED' && currentDetails && currentDetails.runId !== evt.runId) {
+            if (currentDetails.runId) currentDetails = { vulnerabilityId: currentDetails.vulnerabilityId };
+            currentDetails.lastAppliedSeq = 0;
+            currentDetails.attemptNumber = evt.attemptNumber || 1;
         }
         if (currentDetails && evt.attemptNumber && currentDetails.attemptNumber && evt.attemptNumber < currentDetails.attemptNumber) {
             return;
@@ -1623,14 +1706,17 @@
         if (currentDetails && evt.seq) {
             currentDetails.lastAppliedSeq = evt.seq;
         }
-        if (currentDetails && Array.isArray(evt.stages) && evt.stages.length === (currentDetails.stages?.length || 0)) {
-            currentDetails.stages = evt.stages.map((s, idx) => ({ ...(currentDetails.stages[idx] || {}), ...s }));
+        if (currentDetails) {
+            currentDetails = applyProgressSnapshot(currentDetails, evt);
+            if (evt.attemptNumber) currentDetails.attemptNumber = evt.attemptNumber;
+            if (evt.provider) currentDetails.provider = evt.provider;
         }
 
         const idx = resolveEventStageIndex(evt);
 
         switch (evt.type) {
             case 'RUN_STARTED':
+                isRemediating = true;
                 if (currentDetails && evt.runId) currentDetails.runId = evt.runId;
                 if (idx >= 0) setStageStatus(idx, 'in_progress', evt.summary || 'Run started...');
                 if (headerRunIndicator) headerRunIndicator.style.display = 'flex';
@@ -1654,6 +1740,7 @@
                 break;
 
             case 'STAGE_START':
+                isRemediating = true;
                 if (idx >= 0) setStageStatus(idx, 'active', evt.summary || `Stage ${evt.stageNumber} executing...`);
                 if (headerRunIndicator) headerRunIndicator.style.display = 'flex';
                 if (headerRunText) headerRunText.textContent = `Stage ${evt.stageNumber} Active (${evt.stageId})`;
@@ -1688,7 +1775,17 @@
                 if (activeRunSummaryStage) activeRunSummaryStage.textContent = `Stage ${evt.stageNumber} Failed`;
                 break;
 
-            case 'STAGE_BLOCKED':
+            case 'STAGE_BLOCKED': {
+                isRemediating = false;
+                const reason = evt.summary || evt.reason || evt.failureCategory || 'Prerequisite unavailable.';
+                if (idx >= 0) setStageStatus(idx, 'blocked', reason);
+                if (headerRunIndicator) headerRunIndicator.style.display = 'none';
+                if (navActiveRunPulse) navActiveRunPulse.style.display = 'none';
+                if (activeRunSummaryStage) activeRunSummaryStage.textContent = evt.stageNumber ? `Stage ${evt.stageNumber} blocked` : 'Stage blocked';
+                if (activeRunSummaryStatus) activeRunSummaryStatus.textContent = 'Blocked';
+                showToast(reason, 'warning');
+                break;
+            }
             case 'FINAL_GATE_BLOCKED':
                 isRemediating = false;
                 if (idx >= 0) setStageStatus(idx, 'blocked', evt.summary || 'Gate blocked — post-fix validation failed.');
@@ -2076,6 +2173,60 @@
 
         // 4. Average Stage Durations (Horizontal Bar Chart)
         renderStageDurationChart();
+        const details = [...new Set(data.map(finding => finding.Vulnerability_ID))]
+            .map(id => detailsCache.get(id)).filter(Boolean);
+        renderTokenUsageChart(details);
+        renderConfidenceChart(details);
+    }
+
+    function renderEvidenceBars(id, rows, caption, emptyMessage) {
+        const container = document.getElementById(id);
+        if (!container) return;
+        if (!rows.length) {
+            container.innerHTML = `<div class="empty-state"><p>${escapeHtml(emptyMessage)}</p></div>`;
+            return;
+        }
+        const max = Math.max(1, ...rows.map(row => row.count));
+        container.innerHTML = `
+            <div class="dashboard-evidence-chart">
+                ${rows.map(({ label, count, colorClass }) => `
+                    <div class="chart-bar-row">
+                        <span class="chart-bar-label">${escapeHtml(label)}</span>
+                        <div class="chart-bar-track" aria-hidden="true">
+                            <div class="chart-bar-fill ${colorClass}" data-bar-width="${100 * count / max}%"></div>
+                        </div>
+                        <span class="chart-bar-val">${count.toLocaleString()}</span>
+                    </div>`).join('')}
+                <div class="u-font-11 u-text-secondary">${escapeHtml(caption)}</div>
+            </div>`;
+        applyDynamicStyles(container);
+    }
+
+    function renderTokenUsageChart(details) {
+        const requests = details.flatMap(detail => detail.runState?.providerRequests || []);
+        const { reported, estimated, unavailable } = summarizeTokenUsage(requests);
+        const rows = [
+            { label: 'Reported input', count: reported.input, colorClass: 'legend-bg-info' },
+            { label: 'Reported output', count: reported.output, colorClass: 'legend-bg-success' },
+            { label: 'Estimated input', count: estimated.input, colorClass: 'legend-bg-accent' },
+            { label: 'Estimated output', count: estimated.output, colorClass: 'legend-bg-stage4' }
+        ].filter(row => row.count !== null);
+        renderEvidenceBars('chartTokenUsageContainer', rows,
+            `Latest runs for filtered findings · ${requests.length} requests · ${unavailable} with incomplete or unavailable counts`,
+            requests.length ? `Token counts unavailable for ${requests.length} recorded requests.` : 'Token usage will appear after a model request is recorded.');
+    }
+
+    function renderConfidenceChart(details) {
+        const results = details.filter(detail => detail.runState?.runId && detail.evidenceChecklist)
+            .map(detail => detail.evidenceChecklist.recommendation);
+        const rows = [
+            { label: 'Ready for review', count: results.filter(result => result === 'READY_FOR_REVIEW').length, colorClass: 'legend-bg-success' },
+            { label: 'Review required', count: results.filter(result => result === 'REVIEW_REQUIRED').length, colorClass: 'legend-bg-warning' },
+            { label: 'Blocked', count: results.filter(result => result === 'BLOCKED').length, colorClass: 'legend-bg-danger' }
+        ];
+        renderEvidenceBars('chartConfidenceContainer', results.length ? rows : [],
+            'Latest runs for filtered findings. Open a finding to review its score and individual checks.',
+            'Validation results will appear once evidence is recorded.');
     }
 
     function renderActivityTrendChart(data) {
@@ -2676,6 +2827,19 @@
             ? 'Run provider: ' + [identity.id === 'copilot' ? 'Copilot' : identity.id, identity.model, proposal?.kind === 'DOTNET_REPAIR_RECIPE' ? '.NET repair recipe' : ''].filter(Boolean).join(' · ') : '';
         if (!details) return;
 
+        const state = details.runState || {};
+        const requests = state.providerRequests || [];
+        const usage = document.getElementById('runUsage');
+        const { reported, estimated, unavailable } = summarizeTokenUsage(requests);
+        if (usage) usage.textContent = [
+            [state.isolatedWorkspace?.sourceBranch, state.baseCommitHash || state.isolatedWorkspace?.baseCommitSha].filter(Boolean).join(' @ '),
+            requests.length ? requests.length + ' recorded model requests' : 'Model usage unavailable',
+            reported.input !== null || reported.output !== null ? `Reported tokens · input ${reported.input ?? 'unavailable'} · output ${reported.output ?? 'unavailable'}` : '',
+            estimated.input !== null || estimated.output !== null ? `Estimated tokens · input ${estimated.input ?? 'unavailable'} · output ${estimated.output ?? 'unavailable'}` : '',
+            unavailable ? `${unavailable} requests with incomplete or unavailable token counts` : '',
+            ...requests.map(r => `${r.operation}${r.completed === false ? ' (failed)' : ''} · ${r.provider} / ${r.model} · input ${r.usage?.prompt_tokens ?? 'unavailable'} tokens · output ${r.usage?.completion_tokens ?? 'unavailable'} tokens${r.usageSource === 'estimated' ? ' (estimated)' : ''} · ${r.durationMs == null ? 'duration unavailable' : r.durationMs + ' ms'}`)
+        ].filter(Boolean).join('\n');
+
         // 1. Render Stepper
         if (pipelineStepper) {
             pipelineStepper.innerHTML = '';
@@ -2684,7 +2848,7 @@
             let showGate4 = false;
             let showGate6 = false;
             let hasFailure = false;
-            let allDone = true;
+            let allDone = stages.length > 0;
 
             stages.forEach((stage, idx) => {
                 const li = document.createElement('li');
@@ -2758,7 +2922,7 @@
 
             // Overall status badge
             if (pipelineOverallStatus) {
-                const isOverallBlocked = details.status === 'BLOCKED' || details.workflowLifecycle === 'BLOCKED' || isStage3Blocked;
+                const isOverallBlocked = details.status === 'BLOCKED' || details.workflowLifecycle === 'BLOCKED' || stages.some(stage => stage.status === 'blocked') || isStage3Blocked;
                 if (details.workflowLifecycle === 'HANDED_OFF_TO_COPILOT' || details.findingState === 'AWAITING_VERIFIED_RESULT') {
                     pipelineOverallStatus.textContent = 'Awaiting Verified Result';
                     pipelineOverallStatus.className = 'badge badge-status-review';
@@ -2775,6 +2939,9 @@
                 } else if (showGate4 || showGate6) {
                     pipelineOverallStatus.textContent = 'Awaiting Gate';
                     pipelineOverallStatus.className = 'badge badge-status-review';
+                } else if (stages.some(stage => stage.status === 'active' || stage.status === 'in_progress')) {
+                    pipelineOverallStatus.textContent = 'In Progress';
+                    pipelineOverallStatus.className = 'badge badge-status-active';
                 } else if (allDone) {
                     pipelineOverallStatus.textContent = 'Concluded';
                     pipelineOverallStatus.className = 'badge badge-status-pending';
@@ -2834,7 +3001,7 @@
             }
 
             if (finalGateCard) finalGateCard.style.display = showGate6 ? 'flex' : 'none';
-            const hasFailedRunState = details.runState && (details.runState.status === 'FAILED' || details.runState.status === 'INTERRUPTED' || Boolean(details.failedStage));
+            const hasFailedRunState = Boolean(details.failedStage) || ['FAILED', 'BLOCKED', 'INTERRUPTED'].includes(details.runState?.status);
             const showFailurePanel = hasFailure || hasFailedRunState;
             const retryState = buildRetryUiState(details, isRemediating);
             if (activeRunSummaryRetries) {
@@ -2853,7 +3020,11 @@
                     if (failureSummaryText) {
                         failureSummaryText.textContent = retryState.failureReason;
                     }
+                    const publicationFailed = retryState.failedStage === 9 &&
+                        ['GITHUB_PUBLICATION_FAILED', 'AZURE_PUBLICATION_FAILED'].includes(retryState.failureCategory);
+                    btnCloseLocallyAfterPublicationFailure?.classList.toggle('u-hidden', !publicationFailed);
                     if (btnRetryStage) {
+                        btnRetryStage.textContent = publicationFailed ? 'Retry Publication' : 'Retry Stage (Transient)';
                         btnRetryStage.disabled = retryState.retryDisabled;
                         btnRetryStage.title = retryState.retryDisabled
                             ? (retryState.unavailableReason || 'Retry unavailable')
@@ -2943,7 +3114,7 @@
 
     function renderTestEvidenceView(details) {
         if (!valContent) return;
-        const val = details.validation || details.diagnostics || null;
+        const val = details.runState?.postFixValidation || details.validation || details.diagnostics || null;
         const baseVal = details.baselineValidation || null;
         const reScan = details.reScanVerification || null;
         const sec = details.securityReview || null;
@@ -3021,30 +3192,40 @@
                     </div>
                 </div>
 
-                <div class="diagnostic-detail-grid">
-                    <div><strong>Stage &amp; Phase:</strong> <code>${escapeHtml(primaryVal?.stage || (val ? 'Stage 6: Post-Fix Bench Test' : 'Stage 3: Baseline Security Test'))}</code> (${escapeHtml(primaryVal?.testPhase || 'POST_FIX_TEST')})</div>
-                    <div><strong>Command:</strong> <code>${escapeHtml(primaryVal?.command || 'N/A')}</code> | <strong>Repository / Project:</strong> <code>${escapeHtml(primaryVal?.repositoryTested || primaryVal?.workingDirectory || 'N/A')}</code></div>
-                    <div><strong>Failure Category:</strong> <code>${escapeHtml(summary.failCat || 'NONE')}</code> | <strong>Retry Eligible:</strong> <code>${primaryVal?.retryEligible === true ? 'YES' : 'NO'}</code></div>
-                    ${(primaryVal?.rootError || primaryVal?.reason) ? `<div class="u-text-danger u-mt-4"><strong>Root Diagnostic:</strong> ${escapeHtml(primaryVal.rootError || primaryVal.reason)}</div>` : ''}
-                    ${primaryVal?.testReportLocation ? `<div><strong>Test Report Artifact:</strong> <code>${escapeHtml(primaryVal.testReportLocation)}</code></div>` : ''}
-                    ${primaryVal?.suggestedNextAction ? `<div class="u-text-warning u-mt-4"><strong>Suggested Next Action:</strong> ${escapeHtml(primaryVal.suggestedNextAction)}</div>` : ''}
-                    ${baseVal && val ? `<div class="u-mt-4"><strong>Baseline vs Post-Fix:</strong> Baseline=<code>${escapeHtml(baseVal.status || 'N/A')}</code> (${escapeHtml(String(baseVal.testsPassed ?? 0))} passed / ${escapeHtml(String(baseVal.testsFailed ?? 0))} failed) → Post-Fix=<code>${escapeHtml(summary.statusLabel)}</code></div>` : ''}
-                    ${reScan ? `<div><strong>Post-Fix Re-Scan Verification:</strong> <code>${escapeHtml(reScan.status || 'NOT VERIFIED')}</code> — ${escapeHtml(reScan.reason || '')}</div>` : ''}
-                </div>
-
-                <div class="sandbox-meta-strip">
-                    <div><strong>Execution Backend:</strong> <code>${escapeHtml(sandboxBadgeText)}</code> (<code>${escapeHtml(backendText)}</code>) | <strong>Toolchain Profile:</strong> <code>${escapeHtml(profileText)}</code></div>
-                    <div><strong>Network Policy:</strong> <code>${escapeHtml(networkText)}</code> | <strong>Dependency Policy:</strong> <code>${escapeHtml(depText)}</code>${sbom ? ` | <strong>SBOM:</strong> <code>${escapeHtml(sbom.format || 'CycloneDX/1.5')}</code> (${escapeHtml(sbom.sbomStatus || 'NOT_AVAILABLE')})` : ''}</div>
-                </div>
-
+                <dl class="diagnostic-detail-grid">
+                    <dt>Stage</dt><dd>${escapeHtml(primaryVal?.stage || (val ? 'Post-fix bench test' : 'Baseline security test'))} (${escapeHtml(primaryVal?.testPhase || (val ? 'POST_FIX_TEST' : 'BASELINE_SECURITY_TEST'))})</dd>
+                    <dt>Command</dt><dd><code>${escapeHtml(primaryVal?.command || 'N/A')}</code></dd>
+                    <dt>Repository / project</dt><dd><code>${escapeHtml(primaryVal?.repositoryTested || primaryVal?.workingDirectory || 'N/A')}</code></dd>
+                    ${summary.buildPass ? '' : `<dt>Failure category</dt><dd>${escapeHtml(summary.failCat || 'Unknown')}</dd>
+                    <dt>Retry eligible</dt><dd>${primaryVal?.retryEligible ? 'Yes' : 'No'}</dd>`}
+                    ${(primaryVal?.rootError || primaryVal?.reason) ? `<dt>${summary.buildPass ? 'Result' : 'Diagnostic'}</dt><dd>${escapeHtml(primaryVal.rootError || primaryVal.reason)}</dd>` : ''}
+                    ${primaryVal?.testReportLocation ? `<dt>Test report</dt><dd><code>${escapeHtml(primaryVal.testReportLocation)}</code></dd>` : ''}
+                    ${primaryVal?.suggestedNextAction ? `<dt>Next action</dt><dd>${escapeHtml(primaryVal.suggestedNextAction)}</dd>` : ''}
+                    ${baseVal && val ? `<dt>Baseline vs post-fix</dt><dd>${escapeHtml(baseVal.status || 'N/A')} (${escapeHtml(String(baseVal.testsPassed ?? 'unknown'))} passed, ${escapeHtml(String(baseVal.testsFailed ?? 'unknown'))} failed) → ${escapeHtml(summary.statusLabel)}</dd>` : ''}
+                    ${reScan ? `<dt>Post-fix re-scan</dt><dd><strong>${escapeHtml(reScan.status || 'Not verified')}</strong> · ${escapeHtml(reScan.reason || '')}</dd>` : ''}
+                </dl>
+                ${[['Baseline', baseVal], ['Post-fix', val]].map(([phase, run]) => run ? `<details><summary>${phase} test details</summary>
+                    <pre>${escapeHtml([run.command, run.summary, run.rootError,
+                        ...(run.testSuites || []).map(s => `${s.name} · ${s.total} tests, ${s.failures} failures, ${s.errors} errors, ${s.skipped} skipped`), ...(run.testCases?.length ? run.testCases : run.testFailures || []).map(t => [t.testName, t.outcome, t.duration, t.error].filter(Boolean).join(' · ')),
+                        run.testCases?.length ? '' : 'Complete test names unavailable in this result.'].filter(Boolean).join('\n'))}</pre>
+                    ${(run.stdout || run.stderr) ? `<details><summary>Test runner output</summary><pre>${escapeHtml([run.stdout, run.stderr].filter(Boolean).join('\n'))}</pre></details>` : ''}
+                    ${Object.entries(run.outputArtifacts || {}).filter(([name, artifact]) => /\.(trx|xml)$/i.test(name) && typeof artifact?.content === 'string').map(([name, artifact]) => `<details><summary>Raw report · ${escapeHtml(name)}</summary><pre>${escapeHtml(artifact.content)}</pre></details>`).join('')}</details>` : '').join('')}
+                <dl class="sandbox-meta-strip">
+                    <dt>Execution backend</dt><dd>${escapeHtml(sandboxBadgeText)} · ${escapeHtml(backendText)}</dd>
+                    <dt>Toolchain profile</dt><dd><code>${escapeHtml(profileText)}</code></dd>
+                    <dt>Network policy</dt><dd>${escapeHtml(networkText)}</dd>
+                    <dt>Dependency policy</dt><dd>${escapeHtml(depText)}</dd>
+                    ${sbom ? `<dt>SBOM</dt><dd>${escapeHtml(sbom.format || 'CycloneDX/1.5')} (${escapeHtml(sbom.sbomStatus || 'NOT_AVAILABLE')})</dd>` : ''}
+                </dl>
                 <div class="evidence-checklist-card">
                     <div class="u-flex-between u-mb-8">
                         <div>
-                            <div class="u-fw-700">Evidence Verification Checklist</div>
+                            <div class="u-fw-700">Validation confidence ${Number.isInteger(checklist?.confidenceScore) ? checklist.confidenceScore + '%' : 'unavailable'}</div>
                             <div class="u-font-11 u-text-secondary">${escapeHtml(checklist ? checklist.completionSummary : 'Checklist will compute once validation artifacts are collected')}</div>
                         </div>
                         <span class="badge ${recClass}">${escapeHtml(checklist ? checklist.recommendation : (sec?.rating || 'UNVERIFIED'))}</span>
                     </div>
+                    <div class="u-font-11 u-text-secondary u-mb-8">The score is the percentage of applicable evidence checks passed. Review failed and missing checks and any manual controls before using the patch.</div>
                     ${checklist?.finalReviewStatus ? `<div class="u-font-12 u-fw-600 u-mb-8">${escapeHtml(checklist.finalReviewStatus)}</div>` : ''}
                     <div class="checklist-rows">${checklistRowsHtml || '<div class="u-font-12 u-text-muted">No verification checks executed yet.</div>'}</div>
                     ${secretActionsHtml}

@@ -52,7 +52,9 @@
           "executable": "dotnet",
           "baseArgs": [
             "build",
-            "--no-restore",
+            "-p:RestoreSources=/sandbox-cache/nuget",
+            "-p:RestoreForce=true",
+            "-p:NuGetAudit=false",
             "--nologo",
             "/p:EnableNETAnalyzers=true",
             "/p:AnalysisLevel=latest"
@@ -62,7 +64,9 @@
           "executable": "dotnet",
           "baseArgs": [
             "build",
-            "--no-restore",
+            "-p:RestoreSources=/sandbox-cache/nuget",
+            "-p:RestoreForce=true",
+            "-p:NuGetAudit=false",
             "--nologo",
             "/p:EnableNETAnalyzers=true",
             "/p:AnalysisLevel=latest"
@@ -75,6 +79,28 @@
             "package",
             "--vulnerable",
             "--include-transitive"
+          ]
+        },
+        "NUGET_RESTORE_GRAPH": {
+          "executable": "dotnet",
+          "baseArgs": [
+            "restore",
+            "--force",
+            "--source",
+            "/sandbox-cache/nuget",
+            "-p:NuGetAudit=false"
+          ]
+        },
+        "DOTNET_TEST_RESTORED": {
+          "executable": "dotnet",
+          "baseArgs": [
+            "test",
+            "-p:RestoreSources=/sandbox-cache/nuget",
+            "-p:RestoreForce=true",
+            "-p:NuGetAudit=false",
+            "--nologo",
+            "-v",
+            "normal"
           ]
         }
       },
@@ -121,7 +147,7 @@
         "/sandbox-out/roslyn.sarif"
       ],
       "profileVersion": "1.0.0",
-      "profileSha256": "95552373559b5b43ac3aeee21c32e1997460346cffe8f21b54b25c085593c459",
+      "profileSha256": "82341ef924766693de1e3b8eaac0233ae983cbe7908e2735a2188c898ad1b4dc",
       "digestStatus": "TEMPLATE_PLACEHOLDER"
     },
     {
@@ -159,7 +185,9 @@
           "executable": "dotnet",
           "baseArgs": [
             "build",
-            "--no-restore",
+            "-p:RestoreSources=/sandbox-cache/nuget",
+            "-p:RestoreForce=true",
+            "-p:NuGetAudit=false",
             "--nologo",
             "/p:EnableNETAnalyzers=true",
             "/p:AnalysisLevel=latest"
@@ -169,7 +197,9 @@
           "executable": "dotnet",
           "baseArgs": [
             "build",
-            "--no-restore",
+            "-p:RestoreSources=/sandbox-cache/nuget",
+            "-p:RestoreForce=true",
+            "-p:NuGetAudit=false",
             "--nologo",
             "/p:EnableNETAnalyzers=true",
             "/p:AnalysisLevel=latest"
@@ -182,6 +212,28 @@
             "package",
             "--vulnerable",
             "--include-transitive"
+          ]
+        },
+        "NUGET_RESTORE_GRAPH": {
+          "executable": "dotnet",
+          "baseArgs": [
+            "restore",
+            "--force",
+            "--source",
+            "/sandbox-cache/nuget",
+            "-p:NuGetAudit=false"
+          ]
+        },
+        "DOTNET_TEST_RESTORED": {
+          "executable": "dotnet",
+          "baseArgs": [
+            "test",
+            "-p:RestoreSources=/sandbox-cache/nuget",
+            "-p:RestoreForce=true",
+            "-p:NuGetAudit=false",
+            "--nologo",
+            "-v",
+            "normal"
           ]
         }
       },
@@ -236,19 +288,20 @@
       "supportedStack": "java-maven",
       "toolchainVersion": "jdk-17-maven-3.9",
       "targetFrameworks": [
-        "17",
-        "21"
+        "17"
       ],
-      "imageDigest": "sha256:1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b",
-      "imageRef": "maven@sha256:1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b",
-      "digestPolicyNote": "Template digest; pin enterprise-verified Eclipse Temurin JDK 17 + Maven 3.9 digest before container execution.",
+      "imageDigest": "sha256:1a352420f7aba21f5ad08df31bab55f74c013fb491f1ae8ab1dd7ff9ed698584",
+      "imageRef": "docker.io/library/maven@sha256:1a352420f7aba21f5ad08df31bab55f74c013fb491f1ae8ab1dd7ff9ed698584",
+      "digestPolicyNote": "Pinned to the official Docker Hub Maven 3.9 Eclipse Temurin JDK 17 manifest.",
       "approvedCommands": {
         "MAVEN_COMPILE": {
           "executable": "mvn",
           "baseArgs": [
             "compile",
             "-B",
-            "-o"
+            "-o",
+            "-Dmaven.repo.local=/sandbox-cache/m2",
+            "-Duser.home=/sandbox-home"
           ]
         },
         "MAVEN_TEST": {
@@ -256,7 +309,9 @@
           "baseArgs": [
             "test",
             "-B",
-            "-o"
+            "-o",
+            "-Dmaven.repo.local=/sandbox-cache/m2",
+            "-Duser.home=/sandbox-home"
           ]
         }
       },
@@ -278,8 +333,8 @@
         "/sandbox-out/surefire-reports"
       ],
       "profileVersion": "1.0.0",
-      "profileSha256": "5b37d26c26ce4c36258360e787e92a8a3534bde23f8ddc25c86704cebef5e760",
-      "digestStatus": "TEMPLATE_PLACEHOLDER"
+      "profileSha256": "44e100699c63730d7a5a95844e8f9b0b4c9a3d77b3126ecd989fd05ee3f6c683",
+      "digestStatus": "VERIFIED_IMAGE_DIGEST"
     },
     {
       "profileId": "node-22-lts",
@@ -359,7 +414,9 @@
           "executable": "dotnet",
           "baseArgs": [
             "build",
-            "--no-restore",
+            "-p:RestoreSources=/sandbox-cache/nuget",
+            "-p:RestoreForce=true",
+            "-p:NuGetAudit=false",
             "--nologo",
             "/p:EnableNETAnalyzers=true",
             "/p:AnalysisLevel=latest"
@@ -369,7 +426,9 @@
           "executable": "dotnet",
           "baseArgs": [
             "build",
-            "--no-restore",
+            "-p:RestoreSources=/sandbox-cache/nuget",
+            "-p:RestoreForce=true",
+            "-p:NuGetAudit=false",
             "--nologo",
             "/p:EnableNETAnalyzers=true",
             "/p:AnalysisLevel=latest"
@@ -382,6 +441,28 @@
             "package",
             "--vulnerable",
             "--include-transitive"
+          ]
+        },
+        "NUGET_RESTORE_GRAPH": {
+          "executable": "dotnet",
+          "baseArgs": [
+            "restore",
+            "--force",
+            "--source",
+            "/sandbox-cache/nuget",
+            "-p:NuGetAudit=false"
+          ]
+        },
+        "DOTNET_TEST_RESTORED": {
+          "executable": "dotnet",
+          "baseArgs": [
+            "test",
+            "-p:RestoreSources=/sandbox-cache/nuget",
+            "-p:RestoreForce=true",
+            "-p:NuGetAudit=false",
+            "--nologo",
+            "-v",
+            "normal"
           ]
         }
       },
@@ -428,7 +509,7 @@
         "/sandbox-out/roslyn.sarif"
       ],
       "profileVersion": "1.0.0",
-      "profileSha256": "ae3bb9ba317890519a59736e5ea19f8d244166cb5258227c9722d7011f8b822b",
+      "profileSha256": "88cce17ab76599bc90c6727f609754522b591b3b36a9b875238f2c49921a31b3",
       "digestStatus": "VERIFIED_IMAGE_DIGEST"
     }
   ]

@@ -4,7 +4,8 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
-const { spawn, execFileSync } = require('child_process');
+const { spawn, execFile, execFileSync } = require('child_process');
+const { promisify } = require('util');
 const { SANDBOX_READINESS, discoverEnvironment } = require('./environmentDiscovery');
 const { ExecutionBackend, BACKEND_TYPES, SANDBOX_LIFECYCLE_STATES } = require('./executionBackend');
 const { WorkspaceStagingManager, buildSanitizedContainerEnv } = require('./workspaceStaging');
@@ -73,6 +74,7 @@ class ContainerSandboxBackend extends ExecutionBackend {
         this.activeInstances = new Map();
         this.collectedEvidence = new Map();
         this.execFileFn = options.execFileFn || execFileSync;
+        this.inspectImageFn = options.execFileFn || promisify(execFile);
         this.spawnFn = options.spawnFn || spawn;
     }
 
@@ -386,6 +388,11 @@ class ContainerSandboxBackend extends ExecutionBackend {
         const startMs = Date.now();
         const timeoutMs = Number(preparedEnv.policy?.timeoutMs || request.timeoutMs || 60000);
 
+        let graphPath;
+        if (request.operation === 'NUGET_RESTORE_GRAPH') {
+            graphPath = path.join(preparedEnv.staged.workDir, path.dirname(request.inputs[0]), 'obj', 'project.assets.json');
+            if (fs.existsSync(graphPath)) fs.unlinkSync(graphPath);
+        }
         const runArgs = this.buildContainerRunArgs({
             containerName: preparedEnv.containerName,
             instanceId: preparedEnv.instanceId,
@@ -416,13 +423,34 @@ class ContainerSandboxBackend extends ExecutionBackend {
 
         // Verify pinned image exists locally so we never download unapproved images silently
         if (preparedEnv.policy.requirePrePulledImage !== false) {
-            try {
-                this.execFileFn(preparedEnv.binaryPath, ['image', 'inspect', preparedEnv.policy.imageRef], {
-                    timeout: 5000,
-                    stdio: 'ignore',
-                    shell: false
-                });
-            } catch {
+            const probe = new AbortController();
+            const inspectTimeout = Math.min(15000, Math.floor(timeoutMs / 2));
+            preparedEnv.markCancelled = () => probe.abort();
+            let error;
+            let timedOut = false;
+            for (let attempt = 0; attempt < 2 && !probe.signal.aborted; attempt++) {
+                try {
+                    await this.inspectImageFn(preparedEnv.binaryPath, ['image', 'inspect', '--format', '{{.Id}}', preparedEnv.policy.imageRef], {
+                        timeout: inspectTimeout, signal: probe.signal, shell: false, windowsHide: true
+                    });
+                    error = null;
+                    break;
+                } catch (failure) {
+                    error = failure;
+                    timedOut = failure.code === 'ETIMEDOUT' || (failure.killed === true && failure.signal === 'SIGTERM');
+                    if (!timedOut) break;
+                }
+            }
+            preparedEnv.markCancelled = null;
+            const cancelled = probe.signal.aborted;
+            if (error || cancelled) {
+                const missing = /no such (?:image|object)|image not known/i.test(String(error?.stderr || ''));
+                const reasonCode = cancelled ? 'CANCELLED' : timedOut ? 'TIMED_OUT' : missing ? 'TOOLCHAIN_IMAGE_UNAVAILABLE' : 'SANDBOX_UNAVAILABLE';
+                const reason = cancelled ? 'Cancelled before the test container was launched.' : timedOut
+                    ? `${preparedEnv.runtime} did not respond to two checks for the approved image. Retry this stage when the container runtime is responsive.` : missing
+                    ? `Approved image '${preparedEnv.policy.imageRef}' is absent. Run '${preparedEnv.runtime} pull ${preparedEnv.policy.imageRef}', then retry.`
+                    : `Could not inspect the approved image with ${preparedEnv.runtime}. Check the container runtime and retry.`;
+                const machineStatus = cancelled ? OUTCOME_STATUS.CANCELLED : timedOut ? OUTCOME_STATUS.TIMED_OUT : OUTCOME_STATUS.COULD_NOT_RUN;
                 const endTs = new Date();
                 const evidence = {
                     instanceId: preparedEnv.instanceId,
@@ -445,8 +473,8 @@ class ContainerSandboxBackend extends ExecutionBackend {
                     endTime: endTs.toISOString(),
                     durationMs: Date.now() - startMs,
                     exitCode: null,
-                    timedOut: false,
-                    cancelled: false,
+                    timedOut: !cancelled && timedOut,
+                    cancelled,
                     stdout: '',
                     stderr: `Approved digest-pinned image '${preparedEnv.policy.imageRef}' is absent from the local cache. Provision it with '${preparedEnv.runtime} pull ${preparedEnv.policy.imageRef}', then run again.`,
                     outputArtifactHashes: {},
@@ -529,6 +557,19 @@ class ContainerSandboxBackend extends ExecutionBackend {
                 const outputArtifactHashes = this._collectOutputHashes(preparedEnv.staged.outDir);
                 const outputArtifacts = this._collectOutputArtifacts(preparedEnv.staged.outDir);
 
+                if (graphPath) {
+                    delete outputArtifacts['project.assets.json'];
+                    delete outputArtifactHashes['project.assets.json'];
+                }
+                if (graphPath && code === 0) {
+                    const contained = require('../pathUtils').assertPathWithinWorkspace(graphPath, preparedEnv.staged.workDir);
+                    if (contained && fs.existsSync(contained) && fs.lstatSync(graphPath).isFile() && fs.statSync(contained).size <= 32 * 1024 * 1024) {
+                        const bytes = fs.readFileSync(contained);
+                        const digest = { bytes: bytes.length, sha256: crypto.createHash('sha256').update(bytes).digest('hex') };
+                        outputArtifactHashes['project.assets.json'] = digest;
+                        outputArtifacts['project.assets.json'] = { ...digest, fileName: 'project.assets.json', content: bytes.toString('utf8') };
+                    }
+                }
                 if (request.artifactDestinationDir) {
                     try {
                         fs.mkdirSync(request.artifactDestinationDir, { recursive: true });
@@ -649,7 +690,7 @@ class ContainerSandboxBackend extends ExecutionBackend {
             const files = fs.readdirSync(outDir);
             for (const f of files.sort()) {
                 const full = path.join(outDir, f);
-                if (fs.statSync(full).isFile()) {
+                if (fs.lstatSync(full).isFile()) {
                     const buf = fs.readFileSync(full);
                     hashes[f] = {
                         sha256: crypto.createHash('sha256').update(buf).digest('hex'),
@@ -668,7 +709,7 @@ class ContainerSandboxBackend extends ExecutionBackend {
             const files = fs.readdirSync(outDir);
             for (const f of files.sort()) {
                 const full = path.join(outDir, f);
-                if (fs.statSync(full).isFile()) {
+                if (fs.lstatSync(full).isFile()) {
                     const buf = fs.readFileSync(full);
                     artifacts[f] = {
                         fileName: f,

@@ -170,6 +170,14 @@ The MCP server is located in `mcp/VulnerabilityDataMcp` and communicates over ST
 
 ## AI Agent Integrations
 
+### Azure Repos Git (VS Code)
+
+For Microsoft Entra ID sign-in, install Azure CLI on the VS Code extension host and run `az login --allow-no-subscriptions` with the tenant connected to your Azure DevOps organization. If your organization allows personal access tokens, you can instead select **Personal access token (PAT)**. Create an organization-scoped token with **Code (Read)** for browsing and cloning, or **Code (Read & write)** for publishing. GCAS prompts for the token when needed.
+
+In the GCAS dashboard, select the repository source **Clone from Azure Repos**, enter the organization name from `dev.azure.com/<organization>`, and choose the repository, starting branch, and clone folder. You can also select an existing Azure Repos clone using **Local folder**.
+
+At final sign-off, choose **Publish and open draft PR** to push the approved changes on a dedicated branch and open a draft pull request in Azure Repos. The signed-in account needs permission to read the repository, push the branch, and open the pull request.
+
 ### GitHub Copilot Chat (VS Code)
 1. Open GitHub Copilot Chat in VS Code.
 2. Enter:

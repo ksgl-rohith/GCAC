@@ -140,6 +140,9 @@
                             <span id="headerRunText">Stage 1 Active</span>
                         </div>
 
+                        <button class="btn btn-secondary" id="btnPrepareRepository" type="button"
+                            title="Prepare the selected repository for scans and baseline tests">Prepare Repository</button>
+
                         <!-- Scan Repository Button -->
                         <button class="btn btn-secondary btn-scan-repo" id="btnHeaderScan"
                             title="Scan local repository for vulnerabilities">
@@ -213,8 +216,6 @@
                         <span class="target-label">Workspace:</span>
                         <select class="target-csv-select" id="selectWorkspaceFolder" aria-label="Select Workspace Folder"></select>
                     </div>
-
-                    <div class="target-divider"></div>
 
                     <div class="target-chip csv-chip" id="targetCsvChip" title="Active vulnerability scan CSV report">
                         <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor" class="target-icon">
@@ -450,6 +451,14 @@
                                 <!-- Rendered dynamically via dashboard.js using SVG -->
                             </div>
                         </div>
+                        <div class="chart-card">
+                            <div class="chart-header"><div class="chart-title">Remediation Token Usage</div></div>
+                            <div class="chart-body" id="chartTokenUsageContainer"></div>
+                        </div>
+                        <div class="chart-card">
+                            <div class="chart-header"><div class="chart-title">Validation Confidence Results</div></div>
+                            <div class="chart-body" id="chartConfidenceContainer"></div>
+                        </div>
                     </div>
 
                     <!-- Dashboard Bottom Panels: Recent Runs & Pending Reviews -->
@@ -667,7 +676,7 @@
 
                                     <!-- Concise Actions: One Primary + Remaining Secondary -->
                                     <div class="inspector-actions">
-                                        <button class="btn btn-primary btn-copilot-trigger" id="btnLaunchCopilot"
+                                        <button class="btn btn-primary btn-sm btn-copilot-trigger" id="btnLaunchCopilot"
                                             title="Run with Copilot in VS Code Chat">
                                             <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
                                                 <path
@@ -706,6 +715,7 @@
                                             <span class="badge" id="pipelineOverallStatus">Ready</span>
                                         </div>
                                     </div>
+                                    <details class="run-usage-details"><summary>Model usage and source branch</summary><pre id="runUsage"></pre></details>
                                     <div class="scan-coverage-banner u-hidden u-mb-8" id="copilotHandoffBanner"></div>
                                     <ul class="stepper-list" id="pipelineStepper">
                                         <!-- Dynamically rendered timeline -->
@@ -749,12 +759,11 @@
                                         <span class="badge badge-status-remediated">Validation Complete</span>
                                     </div>
                                     <div class="gate-card-body">
-                                        <p>Targeted bench tests and independent security verification passed. Sign off
-                                            to hand off to Application Team CI/CD.</p>
+                                        <p>Validation passed. Keep the verified patch in the isolated worktree or publish it as a draft pull request.</p>
                                     </div>
                                     <div class="gate-card-actions">
-                                        <button class="btn btn-success btn-sm" id="btnFinalApprove">✓ Final
-                                            Sign-off</button>
+                                        <button class="btn btn-secondary btn-sm" id="btnFinalApprove">Keep Changes Local</button>
+                                        <button class="btn btn-success btn-sm" id="btnFinalPublish">Publish &amp; Open Draft PR</button>
                                         <button class="btn btn-danger btn-sm" id="btnFinalReject">✕ Request
                                             Rework</button>
                                     </div>
@@ -777,6 +786,7 @@
                                     </div>
                                     <div class="retry-reason-note u-hidden" id="retryUnavailableReason"></div>
                                     <div class="failure-actions">
+                                        <button class="btn btn-secondary btn-sm u-hidden" id="btnCloseLocallyAfterPublicationFailure">Keep Changes Local</button>
                                         <button class="btn btn-primary btn-sm" id="btnRetryStage"
                                             title="Re-execute a failed or interrupted stage caused by transient errors without changing code">Retry Stage (Transient)</button>
                                         <button class="btn btn-warning btn-sm u-hidden" id="btnReviseFix"
@@ -1121,13 +1131,6 @@
                             </div>
                         </div>
 
-                        <div class="scan-scope-card">
-                            <div class="card-heading">AI provider</div>
-                            <p id="providerSelection">GitHub Copilot (default)</p>
-                            <button class="btn btn-secondary" id="configureProvider">Configure provider and model</button>
-                            <button class="btn btn-secondary" id="checkProvider">Check availability</button>
-                            <p role="status" id="providerStatus"></p>
-                        </div>
                         <!-- Scan Configuration & Scope -->
                         <div class="scan-scope-card">
                             <div class="card-heading">Scan Mode, Execution Scope &amp; Selectors</div>
@@ -1255,6 +1258,19 @@
                         </div>
 
                         <div class="settings-grid">
+                            <div class="settings-card">
+                                <div class="card-heading">Scanner AI provider</div>
+                                <p id="scannerProviderSelection">AI candidate review disabled</p>
+                                <button class="btn btn-secondary" id="configureScannerProvider">Configure scanner provider and model</button>
+                            </div>
+                            <div class="settings-card">
+                                <div class="card-heading">Remediation AI provider</div>
+                                <p id="providerSelection">GitHub Copilot (default)</p>
+                                <button class="btn btn-secondary" id="configureProvider">Configure remediation provider and model</button>
+                                <button class="btn btn-secondary" id="checkProvider">Check availability</button>
+                                <p role="status" id="providerStatus"></p>
+                            </div>
+
                             <!-- Active Repository & CSV Configuration Card -->
                             <div class="settings-card">
                                 <div class="card-heading">Active Repository &amp; Scan Source Configuration</div>

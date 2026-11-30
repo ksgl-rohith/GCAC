@@ -71,6 +71,7 @@ const {
     FINDING_STATE,
     buildRunEvent,
     normalizeCanonicalRunState,
+    reconcileFailureAttribution,
     createCanonicalStages,
     deriveTerminalBanner,
     RunStateManager
@@ -553,7 +554,10 @@ class RemediationEngine {
         const isInterruptedReload = Boolean(state && (state.status === 'INTERRUPTED' || (state.status === 'IN_PROGRESS' && !this.activeRuns.has(vulnId))));
         const postVal = state?.postFixValidation || null;
         const reScan = state?.reScanVerification || null;
-        const failureCategory = state?.failureCategory
+        const baseline = state?.baselineValidation;
+        const oldImageInspectionTimeout = state?.failureCategory === 'TEST_TOOL_MISSING' &&
+            baseline?.reasonCode === 'SANDBOX_UNAVAILABLE' && /Could not inspect the approved image.*within 30 seconds/i.test(baseline.rootError || '');
+        const failureCategory = (oldImageInspectionTimeout ? 'TIMED_OUT' : state?.failureCategory)
             || (isInterruptedReload ? 'INTERRUPTED_BY_RELOAD' : null)
             || postVal?.failureCategory
             || null;
@@ -832,7 +836,8 @@ class RemediationEngine {
         }
 
         const transientEligible = isInterruptedReload
-            || ['TIMED_OUT', 'CANCELLED', 'RUNNER_CRASH', 'INTERRUPTED_BY_RELOAD', 'SCAN_FAILED_TRANSIENT'].includes(failureCategory)
+            || ['TIMED_OUT', 'CANCELLED', 'RUNNER_CRASH', 'INTERRUPTED_BY_RELOAD', 'SCAN_FAILED_TRANSIENT',
+                'GITHUB_PUBLICATION_FAILED', 'AZURE_PUBLICATION_FAILED'].includes(failureCategory)
             || ((failureCategory === 'SANDBOX_UNAVAILABLE' || failureCategory === 'TEST_TOOL_MISSING') && envRecovered)
             || (failureCategory === 'TOOLCHAIN_IMAGE_UNAVAILABLE' && toolchainRecovered);
 
@@ -897,6 +902,9 @@ class RemediationEngine {
 
         if (options.expectedRunId && state.runId && options.expectedRunId !== state.runId) {
             throw new Error(`Run ID Mismatch: Expected run '${options.expectedRunId}', but stored state belongs to '${state.runId}'.`);
+        }
+        if (options.isFinalApproved && (options.approvedRunId !== state.runId || options.approvedDiffSha256 !== state.proposedDiffSha256)) {
+            throw new Error('PUBLICATION_APPROVAL_MISMATCH: Review the current run and diff before retrying publication.');
         }
 
         const rawStage = Number.isInteger(fromStage)
@@ -1014,7 +1022,7 @@ class RemediationEngine {
             attemptId: nextAttemptId,
             retryFromStage: resolvedStage,
             isHumanApproved: resolvedStage >= 6 ? (options.isHumanApproved ?? state.stage4Approved === true) : false,
-            isFinalApproved: false
+            isFinalApproved: resolvedStage === 9 && options.isFinalApproved === true
         });
     }
 
@@ -1136,8 +1144,10 @@ class RemediationEngine {
             return { ...prior, isCompleted: true, isResolved: true, isAwaitingFinalApproval: false,
                 isAwaitingApproval: false, duplicateSubmission: true, validation: prior.postFixValidation };
         }
-        if (options.isFinalApproved && prior?.publicationPlan?.status === 'READY' && options.publishPullRequest !== true) {
-            throw new Error('PUBLICATION_CONSENT_REQUIRED: Final sign-off must explicitly authorize the reviewed GitHub pull request.');
+        if (options.isFinalApproved && ((options.publishPullRequest === true && options.closeLocally === true) ||
+            (options.publishPullRequest === true && prior?.publicationPlan?.status !== 'READY') ||
+            (prior?.publicationPlan?.status === 'READY' && options.publishPullRequest !== true && options.closeLocally !== true))) {
+            throw new Error('PUBLICATION_CONSENT_REQUIRED: Choose local closure or authorize the reviewed pull request.');
         }
         if (options.isHumanApproved && !options.isFinalApproved && !options.retryFromStage && prior?.approvalRecord?.consumedAtStage5) {
             if (!prior.patchAppliedAtStage5) throw new Error('APPROVAL_ALREADY_CONSUMED: Patch application needs recovery; approval cannot be replayed.');
@@ -1333,6 +1343,21 @@ class RemediationEngine {
         const reviewReason = fixtureReviewReason(resolvedRepositoryPath, finding);
         if (reviewReason) throw new Error(reviewReason);
         if (this.isLocalDevelopment) assertDevelopmentRepository(this.registry, resolvedRepositoryPath, options.workspaceTrusted);
+        let repositoryNugetUpgrade = null;
+        if (isScannedFinding && finding.Scanner_ID === 'nuget-audit') {
+            try {
+                const upgrade = require('./scanning/nugetOfflineAudit').verifiedNugetUpgrade(finding, resolvedRepositoryPath, this.workspaceRoot);
+                if (upgrade) {
+                    const manifest = assertPathWithinWorkspace(finding.Location_Path, resolvedRepositoryPath);
+                    repositoryNugetUpgrade = { upgrade, source: fs.readFileSync(manifest, 'utf8') };
+                }
+                if (upgrade) finding = { ...finding, Fixed_Version: upgrade.version, Remediation_Guidance: upgrade.transitive
+                    ? `Pin the resolved transitive package '${finding.Package_Name}' in the project at verified version ${upgrade.version} and validate the restored graph.`
+                    : finding.Remediation_Guidance };
+            } catch (error) {
+                log('DISCOVERY', 'NuGet upgrade verification unavailable: ' + error.message);
+            }
+        }
         const minimizedFinding = buildMinimizedSingleFinding(finding);
 
         let existingState = this.loadRunState(vulnerabilityId);
@@ -1408,6 +1433,8 @@ class RemediationEngine {
 
         const provider = ((isApproved || isRetryExecution) ? existingState?.provider : options.provider) || { id: 'copilot' };
         const modelClient = provider.id === 'copilot' ? this.llmClient : this.providerHost.client(provider, resolvedRepositoryPath);
+        const requests = modelClient.requests || [];
+        const priorRequests = (isApproved || isRetryExecution) ? existingState?.providerRequests || [] : [];
         const runId = ((isApproved || isRetryExecution) && existingState && existingState.runId)
             ? (options.runId || existingState.runId)
             : crypto.randomUUID();
@@ -1675,9 +1702,11 @@ class RemediationEngine {
         }
 
         // Verify real LLM is available before proceeding
-        const availableModels = await modelClient.getAvailableModels({ cancellationToken: options.cancellationToken });
+        const availableModels = await modelClient.getAvailableModels({ cancellationToken: options.cancellationToken, model: provider.model });
         if (availableModels.length === 0) {
-            const errText = 'No real Language Model available. Please ensure GitHub Copilot is installed and active in VS Code (or configure an LLM API provider). The pipeline strictly prohibits fake templates.';
+            const errText = provider.model && provider.id === 'copilot'
+                ? `Selected GitHub Copilot model "${provider.model}" is unavailable. Check model access in VS Code or choose another model for a new run.`
+                : 'No language model available. Sign in to GitHub Copilot in VS Code or configure an AI provider.';
             log('ERROR', errText);
             throw new Error(errText);
         }
@@ -1693,6 +1722,8 @@ class RemediationEngine {
             : 'No source code available on disk.';
 
         const llmCallContext = {
+            onModelRequest: request => requests.push(request),
+            model: provider.model,
             runId,
             cancellationToken: options.cancellationToken,
             filePath: targetRelPath,
@@ -1780,7 +1811,7 @@ Analyze this minimized single-vulnerability finding:
 Scanner rule: ${minimizedFinding.Rule_ID || 'unspecified'}
 Classify the reported finding from its scanner metadata. Leave unverified execution details unknown.
 
-Perform an objective ADVISORY classification (scanner severity remains authoritative) and return JSON with EXACTLY these keys:
+Perform an objective ADVISORY classification (scanner severity remains authoritative). Use a JSON number between 0 and 100 for confidence. Return JSON with EXACTLY these keys:
 {
   "cwe": "<Formal CWE identifier and name matching this finding>",
   "severity": "<Advisory severity: Critical | High | Medium | Low>",
@@ -1788,7 +1819,7 @@ Perform an objective ADVISORY classification (scanner severity remains authorita
   "route": "<SpecializedAction | 3PP | ConfigUpdate | ArchitecturalMigration>",
   "strategy": "<Targeted remediation strategy in 1-2 sentences>",
   "attackVector": "<Primary attack vector and prerequisites>",
-  "confidence": "<number 0-100>",
+  "confidence": 0,
   "summary": "<1-2 sentence executive classification summary>"
 }`;
 
@@ -1797,7 +1828,7 @@ Perform an objective ADVISORY classification (scanner severity remains authorita
             } catch (err) {
                 if (modelClient.strict || err.name === 'OutboundContextBlockedError' || (options.cancellationToken?.isCancellationRequested && currentStageNumber < 6)) throw err;
                 log('CLASSIFY', `LLM JSON parse note: ${err.message}. Retrying with completion...`);
-                const fallbackText = await modelClient.generateCompletion(classifyPrompt, { ...llmCallContext, sourceCode: '' });
+                const fallbackText = await modelClient.generateCompletion(classifyPrompt, { ...llmCallContext, operation: 'classification', sourceCode: '' });
                 this._screenUntrustedText(fallbackText, 'llm:classificationFallback', TRUST_CLASSES.UNTRUSTED_MODEL_RESPONSE, runId, targetRelPath, screeningRecords, chainEvents);
                 classification = {
                     cwe: minimizedFinding.Detailed_Name || 'CWE-Unknown',
@@ -1892,7 +1923,7 @@ Perform complete analysis and return a JSON object with EXACTLY these keys:
                 rca = await modelClient.generateJson(rcaPrompt, { ...llmCallContext, operation: 'analysis' });
             } catch (err) {
                 if (modelClient.strict || err.name === 'OutboundContextBlockedError' || (options.cancellationToken?.isCancellationRequested && currentStageNumber < 6)) throw err;
-                const rawRca = await modelClient.generateCompletion(rcaPrompt, llmCallContext);
+                const rawRca = await modelClient.generateCompletion(rcaPrompt, { ...llmCallContext, operation: 'analysis' });
                 this._screenUntrustedText(rawRca, 'llm:rcaFallback', TRUST_CLASSES.UNTRUSTED_MODEL_RESPONSE, runId, targetRelPath, screeningRecords, chainEvents);
                 rca = {
                     dataFlow: `Source parameter propagates unvalidated to sensitive sink execution in ${path.basename(targetRelPath)}.`,
@@ -2044,17 +2075,31 @@ Return exactly this JSON shape:
 {"edits":[{"oldText":"<exact existing source fragment>","newText":"<replacement fragment>"}]}`;
 
             let patchFeedback = '';
+            let nugetProposal = null;
+            if (finding.Scanner_ID === 'nuget-audit' && /\.csproj$/i.test(targetRelPath)) {
+                let upgrade = repositoryNugetUpgrade?.source === sourceCode
+                    ? repositoryNugetUpgrade.upgrade : null;
+                try {
+                    upgrade ||= require('./scanning/nugetOfflineAudit').verifiedNugetUpgrade(finding, isolatedWorkspace.isolatedRepoPath, this.workspaceRoot);
+                } catch (error) {
+                    log('REMEDIATE', 'Verified NuGet proposal unavailable: ' + error.message);
+                }
+                if (upgrade && upgrade.version === finding.Fixed_Version) {
+                    nugetProposal = require('./dotnetRepairRecipes').nugetRepairProposal({ sourceCode,
+                        packageName: finding.Package_Name, currentVersion: finding.Current_Version, upgrade });
+                }
+            }
             const repairProposal = /\.cs$/i.test(targetRelPath)
                 ? require('./dotnetRepairRecipes').dotnetRepairProposal({ sourceCode, cryptoMigrationContract }) : null;
-            const proposalLimit = repairProposal ? 4 : 3;
+            const proposalLimit = nugetProposal ? 1 : (repairProposal ? 4 : 3);
             for (let proposalAttempt = 1; proposalAttempt <= proposalLimit; proposalAttempt++) {
                 if (options.cancellationToken?.isCancellationRequested) throw new Error('Remediation cancelled before patch proposal.');
-                const usingRecipe = proposalAttempt === 4;
-                const remediationResponse = usingRecipe ? repairProposal : sourceRedactor.restore(await modelClient.generateCompletion(remediationPrompt + patchFeedback, { ...llmCallContext, operation: 'proposal', sourceCode: modelSourceCode }));
+                const usingRecipe = Boolean(nugetProposal) || proposalAttempt === 4;
+                const remediationResponse = usingRecipe ? (nugetProposal || repairProposal) : sourceRedactor.restore(await modelClient.generateCompletion(remediationPrompt + patchFeedback, { ...llmCallContext, operation: 'proposal', sourceCode: modelSourceCode }));
                 this._screenUntrustedText(remediationResponse, usingRecipe ? 'recipe:dotnetSourcePattern' : 'llm:remediationProposal',
                     usingRecipe ? TRUST_CLASSES.UNTRUSTED_SOURCE_CODE : TRUST_CLASSES.UNTRUSTED_MODEL_RESPONSE, runId, targetRelPath, screeningRecords, chainEvents);
                 if (usingRecipe) {
-                    log('REMEDIATE', 'Model correction attempts exhausted. Proposing a recognized .NET source-pattern repair; all compiler, scope and approval checks still apply.');
+                    log('REMEDIATE', nugetProposal ? 'Proposing an exact manifest edit for an advisory-verified NuGet upgrade; scope, approval and restored-graph checks still apply.' : 'Model correction attempts exhausted. Proposing a recognized .NET source-pattern repair; all compiler, scope and approval checks still apply.');
                     chainEvents.push({ timestamp: now(), stage: 'PROPOSAL', eventType: 'DETERMINISTIC_REPAIR_PROPOSED', payload: { targetRelPath } });
                 }
                 patchDiff = '';
@@ -2120,7 +2165,7 @@ Return exactly this JSON shape:
                     }, null, 2));
                     if (proposalAttempt === proposalLimit) throw error;
                     log('REMEDIATE', `Proposal ${proposalAttempt} rejected: ${error.message} Regenerating before approval.`);
-                    patchFeedback = `\nThe previous proposal failed validation: ${error.message}\nReturn corrected JSON edits. Copy oldText verbatim from the original source; include every existing line within it.\nPrevious rejected response:\n${sourceRedactor.redactSource(remediationResponse)}\n`;
+                    patchFeedback = `\nThe previous proposal failed validation: ${error.message}\nReturn corrected JSON edits. Encode a line break with one JSON escape (\n), so newText contains real line breaks after JSON.parse. Copy oldText verbatim from the original source; include every existing line within it.\nPrevious rejected response:\n${sourceRedactor.redactSource(remediationResponse)}\n`;
                     continue;
                 }
                 pendingApprovalRequest = createApprovalRequest({
@@ -2194,7 +2239,7 @@ Return exactly this JSON shape:
 
         const stage4StatePayload = {
             provider, proposalSource,
-            providerRequests: [...((isApproved || isRetryExecution) ? existingState?.providerRequests || [] : []), ...(modelClient.requests || [])],
+            providerRequests: [...priorRequests, ...requests],
             executionMode: this.executionMode,
             developmentBaselineConsent: existingState?.developmentBaselineConsent || null,
             runId,
@@ -2430,6 +2475,7 @@ Return exactly this JSON shape:
         log('BENCH_TEST', `Executing genuine post-fix test suite inside isolated worktree '${isolatedWorkspace.isolatedRepoPath}'...`);
 
         postFixValidation = await this.runPostFixTests(finding, isolatedWorkspace.worktreeDir, {
+            operation: /\.csproj$/i.test(targetRelPath) ? 'DOTNET_TEST_RESTORED' : undefined,
             workingDirectory: isolatedWorkspace.isolatedRepoPath,
             repositoryTested: resolvedRepositoryPath,
             runId,
@@ -2533,9 +2579,8 @@ Return exactly this JSON shape:
             reScanVerification.machineStatus === OUTCOME_STATUS.REGRESSION_DETECTED
         ));
         const stage6Passed = postTestOutcomeForStage6 === OUTCOME_STATUS.PASSED && (!expectsScannerReScan || reScanVerification?.machineStatus === OUTCOME_STATUS.RESOLVED);
-        activeValidationOutcomeRef = reScanFailedAtStage6
-            ? reScanVerification.machineStatus
-            : postTestOutcomeForStage6;
+        activeValidationOutcomeRef = postTestOutcomeForStage6 === OUTCOME_STATUS.PASSED && expectsScannerReScan && !stage6Passed
+            ? reScanVerification?.machineStatus || OUTCOME_STATUS.NOT_VERIFIED : postTestOutcomeForStage6;
 
         onProgress({
             type: stage6Passed ? 'STAGE_COMPLETE' : (postFixValidation.testsFailed > 0 || postTestOutcomeForStage6 === OUTCOME_STATUS.FAILED || reScanFailedAtStage6 ? 'STAGE_FAILED' : 'STAGE_BLOCKED'),
@@ -2543,7 +2588,7 @@ Return exactly this JSON shape:
             stageNumber: 6,
             summary: stage6Passed
                 ? postFixValidation.summary
-                : (postFixValidation.rootError || reScanVerification?.reason || postFixValidation.summary),
+                : ((!postFixValidation.passed && postFixValidation.rootError) || reScanVerification?.reason || postFixValidation.summary),
             failureCategory: stage6Passed ? null : (postTestOutcomeForStage6 === OUTCOME_STATUS.PASSED ? (reScanVerification?.machineStatus || 'RESCAN_NOT_VERIFIED') : postFixValidation.failureCategory),
             validationOutcome: activeValidationOutcomeRef,
             evidenceRef: 'validation.json',
@@ -2667,10 +2712,7 @@ Return a JSON object with EXACTLY these keys:
             suppressionDetected: stageSuppressionDetected
         });
 
-        if (modelClient.requests?.length) {
-            const reviewRequest = modelClient.requests.findLast(request => request.operation === 'review');
-            if (reviewRequest) currentState.providerRequests.push(reviewRequest);
-        }
+        currentState.providerRequests = [...priorRequests, ...requests];
         delete securityReview.score;
         if (outcomeEvaluation.finalValidationOutcome !== OUTCOME_STATUS.PASSED) {
             securityReview.rating = outcomeEvaluation.legacyFinalValidationStatus;
@@ -2733,14 +2775,16 @@ Return a JSON object with EXACTLY these keys:
             reScanVerification.machineStatus === OUTCOME_STATUS.STILL_PRESENT ||
             reScanVerification.machineStatus === OUTCOME_STATUS.REGRESSION_DETECTED
         ));
-        const derivedFailedStage = hasPostTestFailure ? 6 : (hasReScanFailure ? 7 : (!outcomeEvaluation.isResolved ? 8 : null));
+        const scanUnavailable = reScanVerification && ['NOT_VERIFIED', 'INCONCLUSIVE', 'COULD_NOT_RUN', 'BLOCKED'].includes(reScanVerification.machineStatus);
+        const derivedFailedStage = hasPostTestFailure || scanUnavailable ? 6 : (hasReScanFailure ? 7 : (!outcomeEvaluation.isResolved ? 8 : null));
         const derivedFailureCategory = hasPostTestFailure && postFixValidation?.failureCategory && postFixValidation.failureCategory !== 'NONE'
             ? postFixValidation.failureCategory
-            : (reScanVerification?.machineStatus === OUTCOME_STATUS.STILL_PRESENT
+            : scanUnavailable ? 'SCAN_FAILED_TRANSIENT' : (reScanVerification?.machineStatus === OUTCOME_STATUS.STILL_PRESENT
                 ? 'STILL_PRESENT'
                 : (reScanVerification?.machineStatus === OUTCOME_STATUS.REGRESSION_DETECTED ? 'REGRESSION_DETECTED' : (!outcomeEvaluation.isResolved ? 'SECURITY_VERIFICATION_INCOMPLETE' : null)));
         const derivedFailureReason = !outcomeEvaluation.isResolved
-            ? (postFixValidation?.rootError || postFixValidation?.reason || reScanVerification?.reason || outcomeEvaluation.blockingReasons.join('; '))
+            ? ((hasPostTestFailure && (postFixValidation.rootError || postFixValidation.reason)) ||
+                ((hasReScanFailure || scanUnavailable) && reScanVerification.reason) || outcomeEvaluation.blockingReasons.join('; '))
             : null;
 
         onProgress({
@@ -2896,7 +2940,7 @@ Return a JSON object with EXACTLY these keys:
                 failureCategory: currentState.failureCategory,
                 retryEligibility: currentState.retryEligibility,
                 diagnostics: postFixValidation,
-                summary: 'BLOCKED — Post-fix validation failed. Final sign-off is prohibited until validation passes.',
+                summary: derivedFailureReason,
                 message: `Final Review Status: BLOCKED — Post-fix validation ${outcomeEvaluation.finalValidationOutcome}. Review diagnostics and retry or revise the fix.`
             });
 
@@ -2909,7 +2953,7 @@ Return a JSON object with EXACTLY these keys:
                     Test_Status: toLegacyCsvTestDisplay(outcomeEvaluation.testOutcome),
                     Regression_Status: regressionStatus,
                     Final_Validation_Status: outcomeEvaluation.legacyFinalValidationStatus,
-                    Final_Confidence_Score: evidenceChecklist.completionSummary,
+                    Final_Confidence_Score: String(evidenceChecklist.confidenceScore ?? ''),
                     Remediation_Report: path.basename(failedReportPath)
                 });
             }
@@ -2984,6 +3028,7 @@ Return a JSON object with EXACTLY these keys:
                 failedStage: currentState.failedStage,
                 failureCategory: currentState.failureCategory,
                 failureReason: currentState.failureReason,
+                baselineValidation,
                 retryEligibility: currentState.retryEligibility,
                 vulnerabilityId: finding.Vulnerability_ID,
                 reportPath: failedReportPath,
@@ -3002,8 +3047,8 @@ Return a JSON object with EXACTLY these keys:
         if (!isFinalApproved) {
             log('FINAL_GATE', `STOP: Workflow reached Final Human Review Gate (Stage 8) [Outcome:${outcomeEvaluation.finalValidationOutcome}].`);
             currentState.publicationPlan = this.publicationService?.prepare({
-                repositoryPath: resolvedRepositoryPath || repoField, runId, vulnerabilityId: finding.Vulnerability_ID, proposedDiffSha256
-            }) || { status: 'NOT_CONFIGURED', reason: 'GitHub publication is not configured. Final approval closes local evidence only.' };
+                repositoryPath: resolvedRepositoryPath || repoField, selectedBase: isolatedWorkspace.upstreamBranch, runId, vulnerabilityId: finding.Vulnerability_ID, proposedDiffSha256
+            }) || { status: 'NOT_CONFIGURED', reason: 'Pull request publication is not configured. Final approval closes local evidence only.' };
             this.saveRunState(finding.Vulnerability_ID, currentState);
             chainEvents.push({
                 timestamp: new Date().toISOString(),
@@ -3021,7 +3066,7 @@ Return a JSON object with EXACTLY these keys:
                     Test_Status: toLegacyCsvTestDisplay(outcomeEvaluation.testOutcome),
                     Regression_Status: regressionStatus,
                     Final_Validation_Status: outcomeEvaluation.legacyFinalValidationStatus,
-                    Final_Confidence_Score: evidenceChecklist.completionSummary
+                    Final_Confidence_Score: String(evidenceChecklist.confidenceScore ?? '')
                 });
             }
 
@@ -3104,20 +3149,31 @@ Return a JSON object with EXACTLY these keys:
         log('FINAL_GATE', `Final Human Sign-Off Granted [RunId:${runId}]. Evaluating strict machine closure criteria...`);
         onProgress({ type: 'STAGE_START', stageId: 'manual-validations', stageNumber: 9, validationOutcome: outcomeEvaluation.finalValidationOutcome });
         log('DOCUMENTATION', 'Finalizing evidence and executing only the publication plan explicitly authorized at Stage 8.');
-        if (existingState?.publicationPlan?.status === 'READY') {
-            if (!this.publicationService || options.publishPullRequest !== true) throw new Error('GitHub publication requires the reviewed plan and explicit final authorization.');
-            currentState.publicationResult = await this.publicationService.publish({
-                plan: existingState.publicationPlan, worktreeDir: isolatedWorkspace.worktreeDir,
-                approvedFiles: approvedFilePaths, patchDiff, finalApproved: true, runId,
-                expectedHead: isolatedWorkspace.baseCommitSha,
-                expectedFiles: { [targetRelPath]: currentState.expectedPostApplySha256 },
-                commitTitle: `Remediate ${finding.Vulnerability_ID}`,
-                summary: `Remediates ${finding.Vulnerability_ID}.\n\nValidated diff SHA-256: ${proposedDiffSha256}\n\n${postFixValidation.summary}\n\nScanner: ${reScanVerification?.machineStatus || reScanVerification?.status || 'NOT_VERIFIED'}.\n\nFinal human sign-off recorded for run ${runId}.`
-            });
-            chainEvents.push({ timestamp: now(), stage: 'PUBLICATION', eventType: 'GITHUB_PR_CREATED', payload: currentState.publicationResult });
-            log('PUBLICATION', `GitHub draft pull request created: ${currentState.publicationResult.url}`);
+        if (options.publishPullRequest === true) {
+            if (!this.publicationService || existingState?.publicationPlan?.status !== 'READY') throw new Error('Publication requires a reviewed pull request plan.');
+            try {
+                currentState.publicationResult = await this.publicationService.publish({
+                    plan: existingState.publicationPlan, worktreeDir: isolatedWorkspace.worktreeDir,
+                    approvedFiles: approvedFilePaths, patchDiff, finalApproved: true, runId,
+                    expectedHead: isolatedWorkspace.baseCommitSha,
+                    expectedFiles: { [targetRelPath]: currentState.expectedPostApplySha256 },
+                    commitTitle: options.publicationTitle || `Remediate ${finding.Vulnerability_ID}`,
+                    summary: `Remediates ${finding.Vulnerability_ID}.\n\nValidated diff SHA-256: ${proposedDiffSha256}\n\n${postFixValidation.summary}\n\nScanner: ${reScanVerification?.machineStatus || reScanVerification?.status || 'NOT_VERIFIED'}.\n\nFinal human sign-off recorded for run ${runId}.`
+                });
+            } catch (error) {
+                error.failureCategory = existingState.publicationPlan.provider === 'azure' ? 'AZURE_PUBLICATION_FAILED' : 'GITHUB_PUBLICATION_FAILED';
+                throw error;
+            }
+            chainEvents.push({ timestamp: now(), stage: 'PUBLICATION',
+                eventType: existingState.publicationPlan.provider === 'azure' ? 'AZURE_PR_CREATED' : 'GITHUB_PR_CREATED',
+                payload: currentState.publicationResult });
+            log('PUBLICATION', `Published pull request: ${currentState.publicationResult.url}`);
+        } else if (options.closeLocally === true) {
+            currentState.publicationResult = { status: 'LOCAL_ONLY', reason: 'Final reviewer chose to retain the verified remediation in the local isolated worktree.',
+                worktreePath: isolatedWorkspace.worktreeDir };
+            chainEvents.push({ timestamp: now(), stage: 'PUBLICATION', eventType: 'LOCAL_CLOSURE_SELECTED' });
         } else {
-            currentState.publicationResult = { status: 'NOT_CONFIGURED', reason: existingState?.publicationPlan?.reason || 'No reviewed GitHub publication plan exists; no remote action performed.' };
+            currentState.publicationResult = { status: 'NOT_CONFIGURED', reason: existingState?.publicationPlan?.reason || 'No reviewed pull request plan exists; no remote action performed.' };
         }
         evidenceContext.publication = currentState.publicationResult;
 
@@ -3145,7 +3201,7 @@ Return a JSON object with EXACTLY these keys:
                 Severity: governance ? governance.originalScannerSeverity : finding.Severity,
                 Remediation_Status: finalRemediationStatus,
                 Final_Validation_Status: outcomeEvaluation.legacyFinalValidationStatus,
-                Final_Confidence_Score: evidenceChecklist.completionSummary,
+                Final_Confidence_Score: String(evidenceChecklist.confidenceScore ?? ''),
                 Test_Status: toLegacyCsvTestDisplay(outcomeEvaluation.testOutcome),
                 Regression_Status: regressionStatus,
                 Files_Changed: postTestScope.filesChanged.join('; ') || targetRelPath,
@@ -3303,6 +3359,7 @@ Return a JSON object with EXACTLY these keys:
                 executionMode: this.executionMode,
                 localOutcome: this.isLocalDevelopment ? (prerequisiteBlocked ? 'BLOCKED' : 'FAILED') : undefined,
                 ...prev,
+                providerRequests: [...priorRequests, ...requests],
                 provider,
                 runId,
                 attemptId,
@@ -3732,6 +3789,7 @@ function generateMarkdownReport(finding, classification, rca, baselineValidation
             lines.push(`- **Final Review Status**: **${checklist.finalReviewStatus}**`);
             lines.push(`- **Recommendation**: \`${checklist.recommendation}\``);
             lines.push(`- **Evidence Completeness**: **${checklist.completionSummary}** (Failed: ${checklist.failedCount}, Missing: ${checklist.missingCount}, N/A: ${checklist.notApplicableCount})`);
+            lines.push(`- **Validation Confidence**: **${checklist.confidenceScore == null ? 'Unavailable' : checklist.confidenceScore + '%'}**. Confidence measures the applicable checks passed for this patch. Review the check results and any remaining manual controls before use.`);
         }
         if (securityReview) {
             lines.push(`- **Security Audit Rating**: **${securityReview.rating || 'NOT_VERIFIED'}**`);
