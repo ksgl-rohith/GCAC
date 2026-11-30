@@ -490,17 +490,19 @@ function loadVulnerabilityDetails(workspaceRoot, vulnerabilityId) {
     // Extract detailed timing metrics from trace logs
     details.timings = extractTimingsFromTrace(details.traceLog);
 
-    // Deterministic evidence verification checklist (eliminates arbitrary confidence score)
-    if (details.hasEvidence || details.reportMarkdown || details.runState) {
+    // Rebuild verification evidence when loading reports, including older runs.
+    if (canonical?.evidenceChecklist?.confidenceScore !== undefined && details.integrityVerification?.status !== 'TAMPERING_DETECTED') {
+        details.evidenceChecklist = canonical.evidenceChecklist;
+    } else if (details.hasEvidence || details.reportMarkdown || details.runState) {
         details.evidenceChecklist = buildEvidenceChecklist({
             finding: details.finding || { Vulnerability_ID: vulnerabilityId },
             classification: details.classification,
-            rca: details.classification || null,
+            rca: canonical?.rca || details.classification || null,
             sourceToSinkEvidence: details.sourceToSinkEvidence,
             baselineValidation: details.baselineValidation,
             patchDiff: details.patchDiff,
             proposedDiffSha256: details.runState?.proposedDiffSha256 || details.approvalRecord?.proposedDiffSha256 || null,
-            approvalRecord: details.approvalRecord,
+            approvalRecord: canonical?.approvalRecord || details.approvalRecord,
             scopeVerification: details.runState?.scopeVerification || null,
             validation: details.validation || details.diagnostics || null,
             reScanVerification: details.reScanVerification,

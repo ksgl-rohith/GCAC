@@ -12,6 +12,7 @@ const { loadVulnerabilities, updateVulnerabilityRow } = require('./csvParser');
 const { loadVulnerabilityDetails, loadAllReports } = require('./reportParser');
 const { RemediationEngine } = require('./remediationEngine');
 const { GitHubPublication } = require('./githubPublication');
+const { azurePublication, selectAzureCredentials } = require('./azureRepos');
 const { discoverEnvironment } = require('./sandbox/environmentDiscovery');
 const { TrustedExecutionGateway } = require('./sandbox/trustedExecutionGateway');
 const { loadAndVerifyToolchainRegistry, isTemplateDigestProfile } = require('./sandbox/toolchainProfiles');
@@ -59,6 +60,37 @@ let currentCsvPath = '';
 let hasUserInitiatedScan = false;
 let currentScanTarget = '';
 let activeRepoContext = null;
+let workspaceState;
+const SCAN_TARGET_KEY = 'gcac.scanTarget';
+
+async function persistScanTarget(target) {
+    try {
+        await workspaceState?.update?.(SCAN_TARGET_KEY, target || undefined);
+    } catch {
+        vscode.window.showWarningMessage('GCAC could not save the scan target for the next reload.');
+    }
+}
+
+function restoreScanTarget() {
+    const saved = workspaceState?.get?.(SCAN_TARGET_KEY);
+    if (typeof saved !== 'string' || !path.isAbsolute(saved)) return;
+    try {
+        const target = canonicalizePath(saved);
+        if (target !== saved || !fs.existsSync(target) || isSensitiveSystemOrCredentialRoot(target)) return;
+        const inWorkspace = assertPathWithinWorkspace(target, currentWorkspaceRoot);
+        if (!inWorkspace && !vscode.workspace.isTrusted) return;
+        const stats = fs.statSync(target);
+        if (!stats.isDirectory() && !stats.isFile()) return;
+        const inspected = inspectRepositoryTarget(target, currentWorkspaceRoot, registry);
+        const root = stats.isDirectory() ? target : inspected.canonicalRepositoryPath || path.dirname(target);
+        if (isSensitiveSystemOrCredentialRoot(root)) return;
+        if (!inWorkspace) explicitExternalRoots.add(root);
+        activeRepoContext = inspected;
+        currentScanTarget = inWorkspace ? (path.relative(currentWorkspaceRoot, target).replace(/\\/g, '/') || '.') : target;
+    } catch { /* A saved target may have been removed or become inaccessible. */ }
+}
+let aiFindingReview;
+let trivyInstallation;
 let repositorySetupRunning = false;
 const liveProviderProgress = new Map();
 const explicitExternalRoots = new Set();
@@ -183,8 +215,11 @@ function resolveAuthorizedTarget(candidateTarget) {
     return null;
 }
 
-function githubPublicationService() {
-    return new GitHubPublication({ getToken: async () => {
+function repositoryPublicationService() {
+    return new GitHubPublication({ azure: {
+        ...azurePublication,
+        getToken: organization => selectAzureCredentials(vscode, organization, 'Read & write')
+    }, getToken: async () => {
         const session = await vscode.authentication?.getSession('github', ['repo'], { createIfNone: true });
         if (!session?.accessToken) throw new Error('GitHub sign-in is required to publish the reviewed pull request.');
         return session.accessToken;
@@ -195,7 +230,8 @@ async function requestPublicationConsent(vulnerabilityId, mode) {
     const plan = state?.publicationPlan;
     if (state?.formalClosure === 'RESOLVED_CLOSED') return {};
     const canPublish = plan?.status === 'READY';
-    if (mode === 'publish' && !canPublish) throw new Error(plan?.reason || 'GitHub publication is not configured.');
+    if (mode !== 'local' && canPublish) await vscode.commands.executeCommand('gcac.viewDiff', vulnerabilityId);
+    if (mode === 'publish' && !canPublish) throw new Error(plan?.reason || 'Pull request publication is not configured.');
     const local = 'Keep changes local';
     const publish = 'Publish and open draft PR';
     const actions = mode === 'local' || !canPublish ? [local] : mode === 'publish' ? [publish] : [local, publish];
@@ -203,12 +239,18 @@ async function requestPublicationConsent(vulnerabilityId, mode) {
         `Final sign-off for ${vulnerabilityId}`,
         { modal: true, detail: [
             actions.includes(local) ? 'Keep the verified patch in the local isolated worktree and finalize evidence.' : '',
-            actions.includes(publish) ? `Push ${plan.branch} to ${plan.owner}/${plan.repository} and open a draft PR targeting ${plan.baseBranch}.` : '',
-            !canPublish ? (plan?.reason || 'GitHub publication is unavailable for this run.') : '',
+            actions.includes(publish) ? `Push ${plan.branch} to ${plan.remote} and open a draft PR targeting ${plan.baseBranch}.` : '',
+            !canPublish ? (plan?.reason || 'Pull request publication is unavailable for this run.') : '',
             `Diff SHA-256: ${state?.proposedDiffSha256 || 'unavailable'}`
         ].filter(Boolean).join('\n\n') }, ...actions);
     if (!actions.includes(answer)) throw new Error('Final sign-off cancelled.');
-    return { publishPullRequest: answer === publish, closeLocally: answer === local,
+    let publicationTitle;
+    if (answer === publish) {
+        publicationTitle = (await vscode.window.showInputBox({ title: 'Review the commit and draft PR title', value: 'Remediate ' + vulnerabilityId,
+            validateInput: text => text.trim() && text.length <= 200 && !/[\r\n\0]/.test(text) ? undefined : 'Enter a single-line title of up to 200 characters.' }))?.trim();
+        if (!publicationTitle) throw Error('Pull request publication cancelled.');
+    }
+    return { publicationTitle, publishPullRequest: answer === publish, closeLocally: answer === local,
         approvedRunId: state?.runId, approvedDiffSha256: state?.proposedDiffSha256 };
 }
 
@@ -260,6 +302,8 @@ function buildConfigPayload(extra = {}) {
         executionMode: engine?.executionMode || 'ENTERPRISE',
         activeRepo: currentScanTarget || currentWorkspaceRoot,
         activeRepoPath: activeTargetAbs,
+        scanTarget: currentScanTarget,
+        scanTargetIsFolder: Boolean(currentScanTarget && activeRepoContext?.isDirectory),
         activeRepoContext,
         activeCsv: currentCsvPath || '',
         workspaceFolders: wsFolders,
@@ -479,6 +523,8 @@ function broadcast(message) {
  * @param {vscode.ExtensionContext} context
  */
 function activate(context) {
+    workspaceState = context.workspaceState;
+    aiFindingReview = new (require('./aiFindingReview').AiFindingReview)(vscode, context.workspaceState, resolveAuthorizedTarget);
     providerHost = new (require('./providers/host').ProviderHost)(vscode, context);
     extensionRootPath = context?.extensionUri?.fsPath || path.resolve(__dirname, '..');
     currentWorkspaceRoot = vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0
@@ -496,6 +542,7 @@ function activate(context) {
         workspaceRoot: currentWorkspaceRoot,
         extensionRoot: extensionRootPath
     });
+    restoreScanTarget();
 
     const authRoots = buildAuthorizedRoots();
 
@@ -513,7 +560,8 @@ function activate(context) {
     engine = new RemediationEngine(currentWorkspaceRoot, currentCsvPath, {
         extensionRoot: extensionRootPath,
         providerHost,
-        publicationService: githubPublicationService(),
+        aiFindingReview,
+        publicationService: repositoryPublicationService(),
         findingsStore,
         reScanVerifier,
         registry,
@@ -533,6 +581,7 @@ function activate(context) {
     if (vscode.workspace && typeof vscode.workspace.onDidGrantWorkspaceTrust === 'function') {
         vscode.workspace.onDidGrantWorkspaceTrust(() => {
             if (scanController) scanController.setWorkspaceTrust(true);
+            if (!currentScanTarget) restoreScanTarget();
             syncAuthorizedRoots();
             broadcast(buildConfigPayload({}));
         }, null, context.subscriptions);
@@ -736,6 +785,7 @@ function activate(context) {
                         currentScanTarget = assertPathWithinWorkspace(safeTarget, currentWorkspaceRoot)
                             ? (path.relative(currentWorkspaceRoot, safeTarget).replace(/\\/g, '/') || '.')
                             : canonicalizePath(safeTarget);
+                        await persistScanTarget(canonicalizePath(safeTarget));
                         syncAuthorizedRoots();
 
                         if (summary.status === 'No Scannable Inputs' || summary.status === 'Unsupported Repository') {
@@ -899,11 +949,17 @@ function activate(context) {
                     };
 
                     const localConsent = isHumanApproved && !isFinalApproved ? await requestLocalDiffConsent(vulnId) : {};
-                    const publicationConsent = isFinalApproved ? await requestPublicationConsent(vulnId) : {};
+                    const publicationConsent = isFinalApproved ? await requestPublicationConsent(vulnId, /\spublish$/.test(prompt) ? 'publish' : 'local') : {};
+                    const configuredProvider = providerHost.selection();
                     const result = await engine.executePipeline(vulnId, {
                         ...localConsent,
                         ...reviewedProposal,
                         ...publicationConsent,
+                        provider: {
+                            id: 'copilot',
+                            model: (configuredProvider.id === 'copilot' ? configuredProvider.model : undefined) ||
+                                (request.model?.vendor === 'copilot' ? request.model.id : undefined)
+                        },
                         cancellationToken: token,
                         isHumanApproved,
                         isFinalApproved,
@@ -1139,7 +1195,8 @@ async function handleWebviewMessage(message, webview) {
         engine = new RemediationEngine(currentWorkspaceRoot, currentCsvPath, {
             extensionRoot: extensionRootPath,
             providerHost,
-            publicationService: githubPublicationService(),
+            aiFindingReview,
+        publicationService: repositoryPublicationService(),
             findingsStore,
             reScanVerifier,
             registry,
@@ -1206,7 +1263,26 @@ async function handleWebviewMessage(message, webview) {
         }
 
         case 'selectRepo': {
-            const uris = await vscode.window.showOpenDialog({
+            const source = await vscode.window.showQuickPick(['Local folder', 'Clone from GitHub', 'Clone from Azure Repos'], { title: 'Choose repository source' });
+            if (!source) return;
+            let uris;
+            if (source !== 'Local folder') {
+                if (!vscode.workspace.isTrusted) {
+                    vscode.window.showErrorMessage('Grant Workspace Trust before cloning an external repository.');
+                    return;
+                }
+                try {
+                    const clone = source === 'Clone from Azure Repos'
+                        ? require('./azureRepositoryPicker').cloneAzureRepository
+                        : require('./githubRepositoryPicker').cloneGitHubRepository;
+                    const folder = await clone(vscode);
+                    if (!folder) return;
+                    uris = [vscode.Uri.file(folder)];
+                } catch (error) {
+                    vscode.window.showErrorMessage(error.message);
+                    return;
+                }
+            } else uris = await vscode.window.showOpenDialog({
                 canSelectFiles: false,
                 canSelectFolders: true,
                 canSelectMany: false,
@@ -1235,6 +1311,7 @@ async function handleWebviewMessage(message, webview) {
                 currentScanTarget = assertPathWithinWorkspace(canonSelected, currentWorkspaceRoot)
                     ? (path.relative(currentWorkspaceRoot, canonSelected).replace(/\\/g, '/') || '.')
                     : canonSelected;
+                await persistScanTarget(canonSelected);
                 syncAuthorizedRoots();
 
                 const availableCsvs = await getAvailableCsvFiles(currentWorkspaceRoot);
@@ -1283,6 +1360,7 @@ async function handleWebviewMessage(message, webview) {
                 currentScanTarget = inWs
                     ? path.relative(currentWorkspaceRoot, selectedFile).replace(/\\/g, '/')
                     : selectedFile;
+                await persistScanTarget(selectedFile);
                 syncAuthorizedRoots();
 
                 broadcast({
@@ -1309,13 +1387,14 @@ async function handleWebviewMessage(message, webview) {
                     const rel = assertPathWithinWorkspace(safeTarget, currentWorkspaceRoot)
                         ? (path.relative(currentWorkspaceRoot, safeTarget).replace(/\\/g, '/') || '.')
                         : canonicalizePath(safeTarget);
-                    currentScanTarget = rel;
+                    currentScanTarget = rawReq ? rel : '';
                     activeRepoContext = inspectRepositoryTarget(safeTarget, currentWorkspaceRoot, registry);
+                    await persistScanTarget(rawReq ? safeTarget : null);
                     syncAuthorizedRoots();
                     const availableCsvs = await getAvailableCsvFiles(currentWorkspaceRoot);
                     broadcast({
                         type: 'TARGET_SELECTED',
-                        targetPath: rel,
+                        targetPath: currentScanTarget,
                         canonicalPath: safeTarget,
                         isFolder: fs.existsSync(safeTarget) && fs.statSync(safeTarget).isDirectory(),
                         displayName: path.basename(safeTarget) || 'Workspace',
@@ -1336,8 +1415,6 @@ async function handleWebviewMessage(message, webview) {
         case 'clearScanResults': {
             hasUserInitiatedScan = false;
             currentCsvPath = '';
-            currentScanTarget = '';
-            activeRepoContext = null;
             if (findingsStore) {
                 findingsStore.clearFindings();
             }
@@ -1460,7 +1537,8 @@ async function handleWebviewMessage(message, webview) {
                     if (liveState.findingState) details.findingState = liveState.findingState;
                     if (liveState.terminalBanner) details.terminalBanner = liveState.terminalBanner;
                     if (liveState.handoff) details.handoff = liveState.handoff;
-                    if (liveState.evidenceChecklist) details.evidenceChecklist = liveState.evidenceChecklist;
+                    if (liveState.evidenceChecklist?.confidenceScore !== undefined &&
+                        details.integrityVerification?.status !== 'TAMPERING_DETECTED') details.evidenceChecklist = liveState.evidenceChecklist;
                 }
                 if (details && !details.evidenceChecklist) {
                     details.evidenceChecklist = buildEvidenceChecklist({
@@ -1657,6 +1735,7 @@ async function handleWebviewMessage(message, webview) {
                 currentScanTarget = assertPathWithinWorkspace(targetPath, currentWorkspaceRoot)
                     ? (path.relative(currentWorkspaceRoot, targetPath).replace(/\\/g, '/') || '.')
                     : canonicalizePath(targetPath);
+                await persistScanTarget(canonicalizePath(targetPath));
                 syncAuthorizedRoots();
 
                 const availableCsvs = await getAvailableCsvFiles(currentWorkspaceRoot);
@@ -1882,7 +1961,8 @@ async function handleWebviewMessage(message, webview) {
                 }
 
                 const retryStage = message.fromStage ?? eligibility.recommendedStage;
-                const retryPublication = retryStage === 9 && liveState?.failureCategory === 'GITHUB_PUBLICATION_FAILED';
+                const retryPublication = retryStage === 9 &&
+                    ['GITHUB_PUBLICATION_FAILED', 'AZURE_PUBLICATION_FAILED'].includes(liveState?.failureCategory);
                 const publicationConsent = retryPublication ? await requestPublicationConsent(message.vulnerabilityId, 'publish') : {};
                 await engine.retryStage(message.vulnerabilityId, retryStage, {
                     ...publicationConsent,

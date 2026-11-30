@@ -587,6 +587,7 @@ async function run() {
             assert.strictEqual(secPassedCode.missingCheckIds.includes('SECRET_ROTATION_CONFIRMED'), true);
             assert.strictEqual(secPassedCode.missingCheckIds.includes('EXPOSED_CREDENTIAL_INVALIDATED'), true);
             assert.strictEqual(secPassedCode.totalApplicable, 10, 'Secret findings exclude only S2S (N/A) and include all 4 secret checks');
+            assert.strictEqual(secPassedCode.confidenceScore, 70, 'Pending operational controls reduce confidence');
 
             // Confirming secret revocation/rotation yields READY_FOR_REVIEW
             const secConfirmed = buildEvidenceChecklist({
@@ -606,6 +607,9 @@ async function run() {
             });
             assert.strictEqual(secConfirmed.recommendation, REVIEW_RECOMMENDATION.READY_FOR_REVIEW);
             assert.strictEqual(secConfirmed.completionSummary, '10 of 10 required checks complete');
+            assert.strictEqual(secConfirmed.confidenceScore, 100);
+            const tampered = buildEvidenceChecklist({ integrityVerification: { status: 'TAMPERING_DETECTED' } });
+            assert.strictEqual(tampered.confidenceScore, null, 'Suppress a score when verification evidence is tampered');
 
             // Non-secret finding excludes secret checks cleanly from denominator
             const nonSecret = buildEvidenceChecklist({

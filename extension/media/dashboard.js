@@ -13,6 +13,25 @@
         });
     }
 
+    function summarizeTokenUsage(requests) {
+        const summary = {
+            reported: { input: null, output: null },
+            estimated: { input: null, output: null },
+            unavailable: 0
+        };
+        for (const request of requests) {
+            const totals = request.usageSource === 'estimated' ? summary.estimated : summary.reported;
+            const input = request.usage?.prompt_tokens;
+            const output = request.usage?.completion_tokens;
+            const hasInput = Number.isSafeInteger(input) && input >= 0;
+            const hasOutput = Number.isSafeInteger(output) && output >= 0;
+            if (hasInput) totals.input = (totals.input ?? 0) + input;
+            if (hasOutput) totals.output = (totals.output ?? 0) + output;
+            if (!hasInput || !hasOutput) summary.unavailable++;
+        }
+        return summary;
+    }
+
     function aggregateActivityTrend(data) {
         if (!Array.isArray(data) || data.length === 0) {
             return { labels: [], totalCounts: [], remediatedCounts: [] };
@@ -290,6 +309,7 @@
 
     if (typeof module !== 'undefined' && module.exports) {
         module.exports = {
+            summarizeTokenUsage,
             aggregateActivityTrend,
             computeStatusBreakdown,
             aggregateStageDurations,
@@ -1373,7 +1393,7 @@
                         document.getElementById('scannerProviderSelection').textContent = scanner && scanner.id !== 'none'
                             ? [scanner.id, scanner.model, scanner.endpoint].filter(Boolean).join(' · ') : 'AI candidate review disabled';
                         btnLaunchCopilot?.classList.toggle('u-hidden', provider.id !== 'copilot');
-                        const label = provider.id === 'copilot' ? 'GitHub Copilot (default)' :
+                        const label = provider.id === 'copilot' ? 'GitHub Copilot · ' + (provider.model || 'Chat model selection') :
                             provider.id === 'ollama' ? 'Ollama on Extension Host loopback · ' + provider.model :
                             (provider.endpoint || ({openai: 'OpenAI', anthropic: 'Anthropic Claude', gemini: 'Google Gemini'})[provider.id] || provider.id) + ' · ' + provider.model + ' · repository permission and per-request consent required';
                         document.getElementById('providerSelection').textContent = label;
@@ -1387,6 +1407,8 @@
                         executionMode: message.executionMode || 'ENTERPRISE',
                         activeRepo: message.activeRepo || '',
                         activeRepoPath: message.activeRepoPath || '',
+                        scanTarget: message.scanTarget || '',
+                        scanTargetIsFolder: message.scanTargetIsFolder === true,
                         activeRepoContext: message.activeRepoContext || null,
                         activeCsv: message.activeCsv || '',
                         availableCsvs: message.availableCsvs || [],
@@ -1440,7 +1462,15 @@
                     break;
 
                 case 'DETAILS_LOADED':
-                    if (selectedVulnerability && message.details?.vulnerabilityId !== selectedVulnerability.Vulnerability_ID) break;
+                    if (selectedVulnerability && message.details?.vulnerabilityId !== selectedVulnerability.Vulnerability_ID) {
+                        const incoming = message.details;
+                        const cached = detailsCache.get(incoming?.vulnerabilityId);
+                        if (incoming?.vulnerabilityId && (cached?.runId !== incoming.runId || !isOlderRunDetails(cached, incoming))) {
+                            detailsCache.set(incoming.vulnerabilityId, incoming);
+                            renderDashboardCharts();
+                        }
+                        break;
+                    }
                     if (isRemediating && isOlderRunDetails(currentDetails, message.details)) break;
                     currentDetails = message.details;
                     if (currentDetails && currentDetails.vulnerabilityId) {
@@ -1453,6 +1483,7 @@
                     }
                     renderInspectorDetails(currentDetails);
                     renderDashboardMetrics();
+                    renderDashboardCharts();
                     break;
 
                 case 'RETRY_UNAVAILABLE':
@@ -1568,10 +1599,13 @@
     // Target Context & Workspace Configuration
     // --------------------------------------------------------------------------
     function renderConfigContext() {
-        const repoBaseName = currentConfig.activeRepo ? currentConfig.activeRepo.split(/[/\\]/).filter(Boolean).pop() : 'Not Set';
+        const repoPath = currentConfig.activeRepoContext?.canonicalRepositoryPath || currentConfig.activeRepoPath || currentConfig.activeRepo;
+        const repoBaseName = repoPath?.split(/[/\\]/).filter(Boolean).pop() || 'Not Set';
         const csvBaseName = currentConfig.activeCsv ? currentConfig.activeCsv.split(/[/\\]/).filter(Boolean).pop() : 'Not Set';
         const repoCtx = currentConfig.activeRepoContext;
 
+        if (inputScanTargetPath) inputScanTargetPath.value = currentConfig.scanTarget || '';
+        updateSelectedTargetDisplay(currentConfig.scanTarget, currentConfig.scanTargetIsFolder);
         if (displayRepoName) {
             displayRepoName.textContent = currentConfig.executionMode === 'LOCAL_DEVELOPMENT' ? `${repoBaseName} [LOCAL_DEVELOPMENT]` : repoBaseName;
             displayRepoName.title = currentConfig.activeRepoPath || currentConfig.activeRepo || 'No repository selected';
@@ -2148,6 +2182,60 @@
 
         // 4. Average Stage Durations (Horizontal Bar Chart)
         renderStageDurationChart();
+        const details = [...new Set(data.map(finding => finding.Vulnerability_ID))]
+            .map(id => detailsCache.get(id)).filter(Boolean);
+        renderTokenUsageChart(details);
+        renderConfidenceChart(details);
+    }
+
+    function renderEvidenceBars(id, rows, caption, emptyMessage) {
+        const container = document.getElementById(id);
+        if (!container) return;
+        if (!rows.length) {
+            container.innerHTML = `<div class="empty-state"><p>${escapeHtml(emptyMessage)}</p></div>`;
+            return;
+        }
+        const max = Math.max(1, ...rows.map(row => row.count));
+        container.innerHTML = `
+            <div class="dashboard-evidence-chart">
+                ${rows.map(({ label, count, colorClass }) => `
+                    <div class="chart-bar-row">
+                        <span class="chart-bar-label">${escapeHtml(label)}</span>
+                        <div class="chart-bar-track" aria-hidden="true">
+                            <div class="chart-bar-fill ${colorClass}" data-bar-width="${100 * count / max}%"></div>
+                        </div>
+                        <span class="chart-bar-val">${count.toLocaleString()}</span>
+                    </div>`).join('')}
+                <div class="u-font-11 u-text-secondary">${escapeHtml(caption)}</div>
+            </div>`;
+        applyDynamicStyles(container);
+    }
+
+    function renderTokenUsageChart(details) {
+        const requests = details.flatMap(detail => detail.runState?.providerRequests || []);
+        const { reported, estimated, unavailable } = summarizeTokenUsage(requests);
+        const rows = [
+            { label: 'Reported input', count: reported.input, colorClass: 'legend-bg-info' },
+            { label: 'Reported output', count: reported.output, colorClass: 'legend-bg-success' },
+            { label: 'Estimated input', count: estimated.input, colorClass: 'legend-bg-accent' },
+            { label: 'Estimated output', count: estimated.output, colorClass: 'legend-bg-stage4' }
+        ].filter(row => row.count !== null);
+        renderEvidenceBars('chartTokenUsageContainer', rows,
+            `Latest runs for filtered findings · ${requests.length} requests · ${unavailable} with incomplete or unavailable counts`,
+            requests.length ? `Token counts unavailable for ${requests.length} recorded requests.` : 'Token usage will appear after a model request is recorded.');
+    }
+
+    function renderConfidenceChart(details) {
+        const results = details.filter(detail => detail.runState?.runId && detail.evidenceChecklist)
+            .map(detail => detail.evidenceChecklist.recommendation);
+        const rows = [
+            { label: 'Ready for review', count: results.filter(result => result === 'READY_FOR_REVIEW').length, colorClass: 'legend-bg-success' },
+            { label: 'Review required', count: results.filter(result => result === 'REVIEW_REQUIRED').length, colorClass: 'legend-bg-warning' },
+            { label: 'Blocked', count: results.filter(result => result === 'BLOCKED').length, colorClass: 'legend-bg-danger' }
+        ];
+        renderEvidenceBars('chartConfidenceContainer', results.length ? rows : [],
+            'Latest runs for filtered findings. Open a finding to review its score and individual checks.',
+            'Validation results will appear once evidence is recorded.');
     }
 
     function renderActivityTrendChart(data) {
@@ -2748,6 +2836,19 @@
             ? 'Provider for this run: ' + [identity.id === 'copilot' ? 'Copilot' : identity.id, identity.model, proposal?.kind === 'DOTNET_REPAIR_RECIPE' ? '.NET repair recipe' : ''].filter(Boolean).join(' · ') : '';
         if (!details) return;
 
+        const state = details.runState || {};
+        const requests = state.providerRequests || [];
+        const usage = document.getElementById('runUsage');
+        const { reported, estimated, unavailable } = summarizeTokenUsage(requests);
+        if (usage) usage.textContent = [
+            [state.isolatedWorkspace?.sourceBranch, state.baseCommitHash || state.isolatedWorkspace?.baseCommitSha].filter(Boolean).join(' @ '),
+            requests.length ? requests.length + ' recorded model requests' : 'Model usage unavailable',
+            reported.input !== null || reported.output !== null ? `Reported tokens · input ${reported.input ?? 'unavailable'} · output ${reported.output ?? 'unavailable'}` : '',
+            estimated.input !== null || estimated.output !== null ? `Estimated tokens · input ${estimated.input ?? 'unavailable'} · output ${estimated.output ?? 'unavailable'}` : '',
+            unavailable ? `${unavailable} requests with incomplete or unavailable token counts` : '',
+            ...requests.map(r => `${r.operation}${r.completed === false ? ' (failed)' : ''} · ${r.provider} / ${r.model} · input ${r.usage?.prompt_tokens ?? 'unavailable'} tokens · output ${r.usage?.completion_tokens ?? 'unavailable'} tokens${r.usageSource === 'estimated' ? ' (estimated)' : ''} · ${r.durationMs == null ? 'duration unavailable' : r.durationMs + ' ms'}`)
+        ].filter(Boolean).join('\n');
+
         // 1. Render Stepper
         if (pipelineStepper) {
             pipelineStepper.innerHTML = '';
@@ -2928,7 +3029,8 @@
                     if (failureSummaryText) {
                         failureSummaryText.textContent = retryState.failureReason;
                     }
-                    const publicationFailed = retryState.failedStage === 9 && retryState.failureCategory === 'GITHUB_PUBLICATION_FAILED';
+                    const publicationFailed = retryState.failedStage === 9 &&
+                        ['GITHUB_PUBLICATION_FAILED', 'AZURE_PUBLICATION_FAILED'].includes(retryState.failureCategory);
                     btnCloseLocallyAfterPublicationFailure?.classList.toggle('u-hidden', !publicationFailed);
                     if (btnRetryStage) {
                         btnRetryStage.textContent = publicationFailed ? 'Retry Publication' : 'Retry Stage (Transient)';
@@ -3021,7 +3123,7 @@
 
     function renderTestEvidenceView(details) {
         if (!valContent) return;
-        const val = details.validation || details.diagnostics || null;
+        const val = details.runState?.postFixValidation || details.validation || details.diagnostics || null;
         const baseVal = details.baselineValidation || null;
         const reScan = details.reScanVerification || null;
         const sec = details.securityReview || null;
@@ -3111,6 +3213,12 @@
                     ${baseVal && val ? `<dt>Baseline vs post-fix</dt><dd>${escapeHtml(baseVal.status || 'N/A')} (${escapeHtml(String(baseVal.testsPassed ?? 'unknown'))} passed, ${escapeHtml(String(baseVal.testsFailed ?? 'unknown'))} failed) → ${escapeHtml(summary.statusLabel)}</dd>` : ''}
                     ${reScan ? `<dt>Post-fix re-scan</dt><dd><strong>${escapeHtml(reScan.status || 'Not verified')}</strong> · ${escapeHtml(reScan.reason || '')}</dd>` : ''}
                 </dl>
+                ${[['Baseline', baseVal], ['Post-fix', val]].map(([phase, run]) => run ? `<details><summary>${phase} test details</summary>
+                    <pre>${escapeHtml([run.command, run.summary, run.rootError,
+                        ...(run.testSuites || []).map(s => `${s.name} · ${s.total} tests, ${s.failures} failures, ${s.errors} errors, ${s.skipped} skipped`), ...(run.testCases?.length ? run.testCases : run.testFailures || []).map(t => [t.testName, t.outcome, t.duration, t.error].filter(Boolean).join(' · ')),
+                        run.testCases?.length ? '' : 'Complete test names unavailable in this result.'].filter(Boolean).join('\n'))}</pre>
+                    ${(run.stdout || run.stderr) ? `<details><summary>Test runner output</summary><pre>${escapeHtml([run.stdout, run.stderr].filter(Boolean).join('\n'))}</pre></details>` : ''}
+                    ${Object.entries(run.outputArtifacts || {}).filter(([name, artifact]) => /\.(trx|xml)$/i.test(name) && typeof artifact?.content === 'string').map(([name, artifact]) => `<details><summary>Raw report · ${escapeHtml(name)}</summary><pre>${escapeHtml(artifact.content)}</pre></details>`).join('')}</details>` : '').join('')}
                 <dl class="sandbox-meta-strip">
                     <dt>Execution backend</dt><dd>${escapeHtml(sandboxBadgeText)} · ${escapeHtml(backendText)}</dd>
                     <dt>Toolchain profile</dt><dd><code>${escapeHtml(profileText)}</code></dd>
@@ -3121,11 +3229,12 @@
                 <div class="evidence-checklist-card">
                     <div class="u-flex-between u-mb-8">
                         <div>
-                            <div class="u-fw-700">Evidence Verification Checklist</div>
+                            <div class="u-fw-700">Validation confidence ${Number.isInteger(checklist?.confidenceScore) ? checklist.confidenceScore + '%' : 'unavailable'}</div>
                             <div class="u-font-11 u-text-secondary">${escapeHtml(checklist ? checklist.completionSummary : 'Checklist will compute once validation artifacts are collected')}</div>
                         </div>
                         <span class="badge ${recClass}">${escapeHtml(checklist ? checklist.recommendation : (sec?.rating || 'UNVERIFIED'))}</span>
                     </div>
+                    <div class="u-font-11 u-text-secondary u-mb-8">The score is the percentage of applicable evidence checks passed. Review failed and missing checks and any manual controls before using the patch.</div>
                     ${checklist?.finalReviewStatus ? `<div class="u-font-12 u-fw-600 u-mb-8">${escapeHtml(checklist.finalReviewStatus)}</div>` : ''}
                     <div class="checklist-rows">${checklistRowsHtml || '<div class="u-font-12 u-text-muted">No verification checks executed yet.</div>'}</div>
                     ${secretActionsHtml}

@@ -451,6 +451,14 @@
                                 <!-- Rendered dynamically via dashboard.js using SVG -->
                             </div>
                         </div>
+                        <div class="chart-card">
+                            <div class="chart-header"><div class="chart-title">Remediation Token Usage</div></div>
+                            <div class="chart-body" id="chartTokenUsageContainer"></div>
+                        </div>
+                        <div class="chart-card">
+                            <div class="chart-header"><div class="chart-title">Validation Confidence Results</div></div>
+                            <div class="chart-body" id="chartConfidenceContainer"></div>
+                        </div>
                     </div>
 
                     <!-- Dashboard Bottom Panels: Recent Runs & Pending Reviews -->
@@ -707,6 +715,7 @@
                                             <span class="badge" id="pipelineOverallStatus">Ready</span>
                                         </div>
                                     </div>
+                                    <details class="run-usage-details"><summary>Model usage and source branch</summary><pre id="runUsage"></pre></details>
                                     <div class="scan-coverage-banner u-hidden u-mb-8" id="copilotHandoffBanner"></div>
                                     <ul class="stepper-list" id="pipelineStepper">
                                         <!-- Dynamically rendered timeline -->

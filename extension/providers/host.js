@@ -34,7 +34,8 @@ class ProviderHost {
     async status(repository) {
         const { id, model, endpoint } = this.selection();
         if (id === DEFAULT_PROVIDER)
-            return { id, message: 'Interactive Chat handoff. Results require verified engine evidence.' };
+            return { id, model, message: model ? 'The selected model is used for GCAC requests in Copilot Chat.'
+                : 'GCAC uses the Copilot model selected in Chat when available.' };
         try {
             const adapter = this.adapter(id, repository, endpoint);
             await adapter.check(model, { timeout: id === 'azure' ? 90000 : 10000, probeDeployment: true });
@@ -94,7 +95,15 @@ class ProviderHost {
         if (!choice) return;
         let model;
         let endpoint;
-        if (choice.id !== DEFAULT_PROVIDER && choice.id !== 'none') {
+        if (choice.id === DEFAULT_PROVIDER) {
+            const models = await this.vscode.lm?.selectChatModels?.({ vendor: 'copilot' }) || [];
+            const selected = await window.showQuickPick([
+                { label: 'Use Copilot Chat selection', description: 'Automatic when Chat supplies no Copilot model' },
+                ...models.map(candidate => ({ label: candidate.name || candidate.id, description: candidate.id, model: candidate.id }))
+            ], { title: 'Select a GitHub Copilot model' });
+            if (!selected) return;
+            model = selected.model;
+        } else if (choice.id !== 'none') {
             let enterKey = false;
             let credential;
             if (Object.hasOwn(providers, choice.id)) {
