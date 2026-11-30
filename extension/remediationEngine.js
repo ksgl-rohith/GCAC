@@ -303,7 +303,7 @@ class RemediationEngine {
         const statePath = this.getRunStatePath(vulnerabilityId);
         if (fs.existsSync(statePath)) {
             try {
-                return reconcileFailureAttribution(reconcileStage4Approval(JSON.parse(fs.readFileSync(statePath, 'utf-8'))));
+                return reconcileStage4Approval(JSON.parse(fs.readFileSync(statePath, 'utf-8')));
             } catch (e) {}
         }
         return null;

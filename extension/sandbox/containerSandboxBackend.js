@@ -459,12 +459,12 @@ class ContainerSandboxBackend extends ExecutionBackend {
                     backendType: this.backendType,
                     runtime: preparedEnv.runtime,
                     sandboxStatus: SANDBOX_READINESS.SANDBOX_UNAVAILABLE,
-                    lifecycleState: cancelled ? SANDBOX_LIFECYCLE_STATES.CANCELLED : timedOut ? SANDBOX_LIFECYCLE_STATES.TIMED_OUT : SANDBOX_LIFECYCLE_STATES.BLOCKED,
-                    machineStatus,
-                    status: machineStatus,
-                    failureCategory: reasonCode,
-                    reasonCode,
-                    reason,
+                    lifecycleState: SANDBOX_LIFECYCLE_STATES.BLOCKED,
+                    machineStatus: OUTCOME_STATUS.COULD_NOT_RUN,
+                    status: 'COULD NOT RUN',
+                    failureCategory: 'TOOLCHAIN_IMAGE_UNAVAILABLE',
+                    reasonCode: 'TOOLCHAIN_IMAGE_UNAVAILABLE',
+                    reason: `Approved digest-pinned image '${preparedEnv.policy.imageRef}' is absent from the local cache. Provision it with '${preparedEnv.runtime} pull ${preparedEnv.policy.imageRef}', then run again.`,
                     imageDigest: preparedEnv.policy.imageRef,
                     executable: request.executable,
                     args: request.args || [],
@@ -476,9 +476,9 @@ class ContainerSandboxBackend extends ExecutionBackend {
                     timedOut: !cancelled && timedOut,
                     cancelled,
                     stdout: '',
-                    stderr: reason,
+                    stderr: `Approved digest-pinned image '${preparedEnv.policy.imageRef}' is absent from the local cache. Provision it with '${preparedEnv.runtime} pull ${preparedEnv.policy.imageRef}', then run again.`,
                     outputArtifactHashes: {},
-                    summary: `COULD NOT RUN (${reasonCode}) — ${reason}`
+                    summary: `COULD NOT RUN (TOOLCHAIN_IMAGE_UNAVAILABLE) — Approved digest-pinned image '${preparedEnv.policy.imageRef}' is absent from the local cache. Provision it with '${preparedEnv.runtime} pull ${preparedEnv.policy.imageRef}', then run again.`
                 };
                 this.collectedEvidence.set(preparedEnv.instanceId, evidence);
                 return evidence;

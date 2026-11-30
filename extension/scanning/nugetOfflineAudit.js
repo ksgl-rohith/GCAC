@@ -24,7 +24,7 @@ function cachedUpgrade(id, current, advisories, cacheRoot) {
     }) || '';
 }
 
-function findAuditProjects(target, abortSignal) {
+function auditResolvedProjects(target, snapshot, abortSignal, cacheRoot = process.env.NUGET_PACKAGES || path.join(require('os').homedir(), '.nuget', 'packages')) {
     const projects = [];
     const skipped = new Set(['.git', 'node_modules', 'bin', 'obj', 'packages', 'output', 'remediation-output', 'workspaces', 'evidence']);
     const walk = dir => {
@@ -110,11 +110,7 @@ function auditResolvedProjects(target, snapshot, abortSignal, cacheRoot = proces
                 seen.add(key);
                 const direct = references.filter(ref => ref[1].toLowerCase() === id.toLowerCase());
                 const exact = direct.length === 1 && direct[0][0].match(/\bVersion=["']([^"']+)["']/i)?.[1] === version;
-                // A single-framework project can explicitly pin a resolved transitive package.
-                const frameworks = Object.values(assets.project.frameworks);
-                const transitivePin = !direct.length && frameworks.length === 1 && !Object.keys(frameworks[0].dependencies || {})
-                    .some(name => name.toLowerCase() === id.toLowerCase());
-                const fixedVersion = exact || transitivePin ? cachedUpgrade(id, version, snapshot.packages[id.toLowerCase()], cacheRoot) : '';
+                const fixedVersion = exact ? cachedUpgrade(id, version, snapshot.packages[id.toLowerCase()], cacheRoot) : '';
                 results.push({ path: project, frameworks: [{ [direct.length ? 'topLevelPackages' : 'transitivePackages']: [{ id, resolvedVersion: version, fixedVersion,
                     vulnerabilities: [{ advisoryUrl: advisory.url, severity: ['Low', 'Moderate', 'High', 'Critical'][advisory.severity] }] }] }] });
             }

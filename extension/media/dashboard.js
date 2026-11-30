@@ -1462,16 +1462,7 @@
                     break;
 
                 case 'DETAILS_LOADED':
-                    if (selectedVulnerability && message.details?.vulnerabilityId !== selectedVulnerability.Vulnerability_ID) {
-                        const incoming = message.details;
-                        const cached = detailsCache.get(incoming?.vulnerabilityId);
-                        if (incoming?.vulnerabilityId && (cached?.runId !== incoming.runId || !isOlderRunDetails(cached, incoming))) {
-                            detailsCache.set(incoming.vulnerabilityId, incoming);
-                            renderDashboardCharts();
-                        }
-                        break;
-                    }
-                    if (isRemediating && isOlderRunDetails(currentDetails, message.details)) break;
+                    if (selectedVulnerability && message.details?.vulnerabilityId !== selectedVulnerability.Vulnerability_ID) break;
                     currentDetails = message.details;
                     if (currentDetails && currentDetails.vulnerabilityId) {
                         detailsCache.set(currentDetails.vulnerabilityId, currentDetails);
@@ -2833,7 +2824,7 @@
         const identity = details?.provider || details?.runState?.provider;
         const proposal = details?.runState?.proposalSource;
         document.getElementById('runProviderIdentity').textContent = identity
-            ? 'Provider for this run: ' + [identity.id === 'copilot' ? 'Copilot' : identity.id, identity.model, proposal?.kind === 'DOTNET_REPAIR_RECIPE' ? '.NET repair recipe' : ''].filter(Boolean).join(' · ') : '';
+            ? 'Run provider: ' + [identity.id === 'copilot' ? 'Copilot' : identity.id, identity.model, proposal?.kind === 'DOTNET_REPAIR_RECIPE' ? '.NET repair recipe' : ''].filter(Boolean).join(' · ') : '';
         if (!details) return;
 
         const state = details.runState || {};

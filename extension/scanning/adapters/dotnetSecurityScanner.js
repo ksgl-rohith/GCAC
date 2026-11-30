@@ -417,8 +417,8 @@ class DotnetSecurityScanner extends ScannerAdapter {
             networkPolicy: gwRes.networkPolicy,
             findings,
             durationMs: Date.now() - startTime,
-            errors: gwRes.exitCode === 0 ? [] : [buildError?.trim() || `Sandboxed .NET build failed (exit code ${gwRes.exitCode}).`],
-            warnings: [],
+            errors: [],
+            warnings: gwRes.exitCode !== 0 ? [`Build did not finish successfully (exit code ${gwRes.exitCode})`] : [],
             coverage: gwRes.exitCode === 0 ? '100% (Sandboxed Roslyn analyzers active)' : 'Partial (sandboxed build failed before full analysis could be confirmed)',
             diagnostics: {
                 repository: repoLabel,

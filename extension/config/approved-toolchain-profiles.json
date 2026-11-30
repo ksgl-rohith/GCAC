@@ -280,7 +280,7 @@
         "/sandbox-out/roslyn.sarif"
       ],
       "profileVersion": "1.0.0",
-      "profileSha256": "8d2555931d51f0fb78784c3b67915a6163473b2a9a190b9709af9fac248244fa",
+      "profileSha256": "bc2cae92c04ffd43cf4a9b9050194857d2a1abfb89117ea59e24f5132671531e",
       "digestStatus": "VERIFIED_IMAGE_DIGEST"
     },
     {
