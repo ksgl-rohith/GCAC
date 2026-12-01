@@ -13,6 +13,25 @@
         });
     }
 
+    function summarizeTokenUsage(requests) {
+        const summary = {
+            reported: { input: null, output: null },
+            estimated: { input: null, output: null },
+            unavailable: 0
+        };
+        for (const request of requests) {
+            const totals = request.usageSource === 'estimated' ? summary.estimated : summary.reported;
+            const input = request.usage?.prompt_tokens;
+            const output = request.usage?.completion_tokens;
+            const hasInput = Number.isSafeInteger(input) && input >= 0;
+            const hasOutput = Number.isSafeInteger(output) && output >= 0;
+            if (hasInput) totals.input = (totals.input ?? 0) + input;
+            if (hasOutput) totals.output = (totals.output ?? 0) + output;
+            if (!hasInput || !hasOutput) summary.unavailable++;
+        }
+        return summary;
+    }
+
     function aggregateActivityTrend(data) {
         if (!Array.isArray(data) || data.length === 0) {
             return { labels: [], totalCounts: [], remediatedCounts: [] };
@@ -184,7 +203,9 @@
         const failedStage = details?.failedStage ?? eligibility?.failedStage ?? details?.runState?.failedStage ?? null;
         const failedStageTitle = eligibility?.failedStageTitle || (failedStage ? `Failed at Stage ${failedStage}` : 'Validation / Execution Failed');
         const failureCategory = details?.failureCategory || eligibility?.failureCategory || details?.validation?.failureCategory || '';
-        const failureReason = details?.failureReason || details?.validation?.rootError || details?.validation?.reason || 'Execution did not succeed.';
+        const recordedReason = details?.failureReason;
+        const reviewReason = recordedReason === 'Independent security review rated FAIL.' ? details?.securityReview?.summary : null;
+        const failureReason = reviewReason || recordedReason || details?.validation?.rootError || details?.validation?.reason || 'Execution did not succeed.';
 
         if (isActiveExecution) {
             return {
@@ -279,6 +300,20 @@
         };
     }
 
+    function describeTestRun(run, isBaseline) {
+        if (!run) return '';
+        const command = String(run.command || '').trim();
+        let suite = 'repository tests';
+        if (/^dotnet\s+test\b/i.test(command)) suite = '.NET test suite';
+        else if (/^(?:mvn|mvnw(?:\.cmd)?)\s/i.test(command)) suite = 'Maven test suite';
+        else if (/^(?:npm\s+test|node\s+--test)\b/i.test(command)) suite = 'JavaScript test suite';
+        const purpose = isBaseline ? 'establish how the original code behaves' : 'check for regressions after applying the patch';
+        const { isNotExecuted } = computeTestEvidenceSummary(run);
+        return isNotExecuted
+            ? `The ${suite} could not run to completion. It was selected to ${purpose}.`
+            : `The runner uses the ${suite} to ${purpose}.`;
+    }
+
     function isOlderRunDetails(current, incoming) {
         if (!current?.runId || !incoming || current.vulnerabilityId !== incoming.vulnerabilityId) return false;
         if (!incoming.runId || current.runId !== incoming.runId) return true;
@@ -290,6 +325,7 @@
 
     if (typeof module !== 'undefined' && module.exports) {
         module.exports = {
+            summarizeTokenUsage,
             aggregateActivityTrend,
             computeStatusBreakdown,
             aggregateStageDurations,
@@ -297,6 +333,7 @@
             formatScanHistoryEntry,
             buildRetryUiState,
             computeTestEvidenceSummary,
+            describeTestRun,
             applyProgressSnapshot,
             isOlderRunDetails
         };
@@ -584,21 +621,15 @@
     const chkScanDotnet = document.getElementById('chkScanDotnet');
     const chkScanNuget = document.getElementById('chkScanNuget');
     const chkScanCodeql = document.getElementById('chkScanCodeql');
+    const chkAssisted = document.getElementById('chkAssisted');
+    chkAssisted?.addEventListener('change', () => {
+        for (const checkbox of chkAssisted.closest('.scan-options-row').querySelectorAll('input[type=checkbox]')) {
+            if (checkbox !== chkAssisted) checkbox.disabled = chkAssisted.checked;
+        }
+    });
     const scanHistoryTableBody = document.getElementById('scanHistoryTableBody');
     let scanTimerInterval = null;
     let scanStartTime = 0;
-
-    // DOM Elements - CodeQL Status Panel
-    const codeqlStatusBadge    = document.getElementById('codeqlStatusBadge');
-    const codeqlStatusText     = document.getElementById('codeqlStatusText');
-    const codeqlInstallGuide   = document.getElementById('codeqlInstallGuide');
-    const codeqlInstalledInfo  = document.getElementById('codeqlInstalledInfo');
-    const codeqlVersionDisplay = document.getElementById('codeqlVersionDisplay');
-    const codeqlBinaryDisplay  = document.getElementById('codeqlBinaryDisplay');
-    const codeqlInstallCmd     = document.getElementById('codeqlInstallCmd');
-    const btnRefreshCodeqlStatus   = document.getElementById('btnRefreshCodeqlStatus');
-    const btnInstallCodeql         = document.getElementById('btnInstallCodeql');
-    const btnCopyCodeqlInstallCmd  = document.getElementById('btnCopyCodeqlInstallCmd');
 
     // DOM Elements - Target Selection & Scan Chooser
     const dashZeroStateBanner = document.getElementById('dashZeroStateBanner');
@@ -753,13 +784,13 @@
                 updateActiveRunView(selectedVulnerability);
             }
         } else if (viewId === 'review-queue') {
+            postToHost({ command: 'requestData' });
             renderReviewQueueView();
         } else if (viewId === 'reports') {
             postToHost({ command: 'loadReports' });
         } else if (viewId === 'scans') {
             postToHost({ command: 'getScanners' });
             postToHost({ command: 'getScanHistory' });
-            postToHost({ command: 'getCodeqlStatus' });
         }
     }
 
@@ -951,29 +982,6 @@
             });
         }
 
-        // ── CodeQL Status Panel ──────────────────────────────────────────────
-        if (btnRefreshCodeqlStatus) {
-            btnRefreshCodeqlStatus.addEventListener('click', () => {
-                if (codeqlStatusBadge) { codeqlStatusBadge.className = 'badge badge-secondary'; codeqlStatusBadge.textContent = 'Checking...'; }
-                if (codeqlStatusText) codeqlStatusText.textContent = 'Re-checking CodeQL CLI status...';
-                postToHost({ command: 'getCodeqlStatus' });
-            });
-        }
-        if (btnInstallCodeql) {
-            btnInstallCodeql.addEventListener('click', () => {
-                postToHost({ command: 'installCodeql' });
-                showToast('CodeQL install initiated — check the terminal for progress.', 'info');
-            });
-        }
-        if (btnCopyCodeqlInstallCmd) {
-            btnCopyCodeqlInstallCmd.addEventListener('click', () => {
-                const cmd = codeqlInstallCmd ? codeqlInstallCmd.textContent : 'node scripts/setup-codeql.js';
-                if (navigator.clipboard) {
-                    navigator.clipboard.writeText(cmd).then(() => showToast('Install command copied to clipboard', 'success'));
-                }
-            });
-        }
-
         // Global Search
         if (globalSearchInput) {
             globalSearchInput.addEventListener('input', () => {
@@ -1078,12 +1086,7 @@
 
         // Detail Panel Close
         if (btnCloseDetail) {
-            btnCloseDetail.addEventListener('click', () => {
-                detailPanel.classList.remove('visible');
-                vulnWorkspaceLayout.classList.remove('with-detail');
-                document.querySelectorAll('.vuln-row').forEach(r => r.classList.remove('active'));
-                selectedVulnerability = null;
-            });
+            btnCloseDetail.addEventListener('click', clearInspector);
         }
 
         document.getElementById('checkProvider')?.addEventListener('click', () => postToHost({ command: 'providerStatus' }));
@@ -1155,7 +1158,7 @@
         // Stage 6 Final Gate Actions
         const requestFinalSignOff = publicationMode => {
             if (!selectedVulnerability || isRemediating) return;
-            postToHost({ command: 'approveFinalGate', vulnerabilityId: selectedVulnerability.Vulnerability_ID, publicationMode });
+            postToHost({ command: 'approveFinalGate', vulnerabilityId: selectedVulnerability.Vulnerability_ID, runId: currentDetails?.runId, diff: currentDetails?.proposedDiffSha256, publicationMode });
         };
         btnFinalApprove?.addEventListener('click', () => requestFinalSignOff('local'));
         btnFinalPublish?.addEventListener('click', () => requestFinalSignOff('publish'));
@@ -1255,6 +1258,9 @@
             });
         }
 
+        document.getElementById('btnOpenWorktree')?.addEventListener('click', () => {
+            if (selectedVulnerability) postToHost({ command: 'openVerifiedWorktreeFile', vulnerabilityId: selectedVulnerability.Vulnerability_ID });
+        });
         if (btnOpenNativeDiff) {
             btnOpenNativeDiff.addEventListener('click', () => {
                 if (selectedVulnerability) {
@@ -1371,9 +1377,9 @@
                         const provider = message.provider || {id:'copilot'};
                         const scanner = message.scannerProvider;
                         document.getElementById('scannerProviderSelection').textContent = scanner && scanner.id !== 'none'
-                            ? [scanner.id, scanner.model, scanner.endpoint].filter(Boolean).join(' · ') : 'AI candidate review disabled';
+                            ? [scanner.id, scanner.model, scanner.endpoint].filter(Boolean).join(' · ') : 'AI-assisted scan disabled';
                         btnLaunchCopilot?.classList.toggle('u-hidden', provider.id !== 'copilot');
-                        const label = provider.id === 'copilot' ? 'GitHub Copilot (default)' :
+                        const label = provider.id === 'copilot' ? 'GitHub Copilot · ' + (provider.model || 'Chat model selection') :
                             provider.id === 'ollama' ? 'Ollama on Extension Host loopback · ' + provider.model :
                             (provider.endpoint || ({openai: 'OpenAI', anthropic: 'Anthropic Claude', gemini: 'Google Gemini'})[provider.id] || provider.id) + ' · ' + provider.model + ' · repository permission and per-request consent required';
                         document.getElementById('providerSelection').textContent = label;
@@ -1387,6 +1393,8 @@
                         executionMode: message.executionMode || 'ENTERPRISE',
                         activeRepo: message.activeRepo || '',
                         activeRepoPath: message.activeRepoPath || '',
+                        scanTarget: message.scanTarget || '',
+                        scanTargetIsFolder: message.scanTargetIsFolder === true,
                         activeRepoContext: message.activeRepoContext || null,
                         activeCsv: message.activeCsv || '',
                         availableCsvs: message.availableCsvs || [],
@@ -1416,7 +1424,8 @@
                     if (message.preloadedDetails && Array.isArray(message.preloadedDetails)) {
                         message.preloadedDetails.forEach(det => {
                             if (det && det.vulnerabilityId) {
-                                detailsCache.set(det.vulnerabilityId, det);
+                                const cached = detailsCache.get(det.vulnerabilityId);
+                                if (cached?.runId !== det.runId || !isOlderRunDetails(cached, det)) detailsCache.set(det.vulnerabilityId, det);
                             }
                         });
                     }
@@ -1431,6 +1440,8 @@
                         const updated = allVulnerabilities.find(v => v.Vulnerability_ID === selectedVulnerability.Vulnerability_ID);
                         if (updated) {
                             selectVulnerability(updated, true);
+                        } else {
+                            clearInspector();
                         }
                     }
 
@@ -1440,8 +1451,17 @@
                     break;
 
                 case 'DETAILS_LOADED':
-                    if (selectedVulnerability && message.details?.vulnerabilityId !== selectedVulnerability.Vulnerability_ID) break;
-                    if (isRemediating && isOlderRunDetails(currentDetails, message.details)) break;
+                    if (!selectedVulnerability || message.details?.vulnerabilityId !== selectedVulnerability.Vulnerability_ID) {
+                        const incoming = message.details;
+                        const cached = detailsCache.get(incoming?.vulnerabilityId);
+                        if (incoming?.vulnerabilityId && (cached?.runId !== incoming.runId || !isOlderRunDetails(cached, incoming))) {
+                            detailsCache.set(incoming.vulnerabilityId, incoming);
+                            renderDashboardCharts();
+                        }
+                        break;
+                    }
+                    if ((isRemediating || currentDetails?.runId === message.details?.runId) &&
+                        isOlderRunDetails(currentDetails, message.details)) break;
                     currentDetails = message.details;
                     if (currentDetails && currentDetails.vulnerabilityId) {
                         detailsCache.set(currentDetails.vulnerabilityId, currentDetails);
@@ -1451,8 +1471,10 @@
                         if (headerRunIndicator) headerRunIndicator.style.display = 'none';
                         if (navActiveRunPulse) navActiveRunPulse.style.display = 'none';
                     }
+                    updateActiveRunView(selectedVulnerability);
                     renderInspectorDetails(currentDetails);
                     renderDashboardMetrics();
+                    renderDashboardCharts();
                     break;
 
                 case 'RETRY_UNAVAILABLE':
@@ -1537,9 +1559,12 @@
                     renderScannersCards(message.scanners);
                     break;
 
-                case 'CODEQL_STATUS':
-                    handleCodeqlStatus(message);
+                case 'TRIVY_STATUS': {
+                    if (message.error) showToast(message.error, 'error');
+                    postToHost({ command: 'getScanners' });
+                    if (message.enable) document.getElementById('chkTrivy').checked = true;
                     break;
+                }
 
                 case 'SCAN_HISTORY_LOADED':
                     renderScanHistory(message.history);
@@ -1568,10 +1593,13 @@
     // Target Context & Workspace Configuration
     // --------------------------------------------------------------------------
     function renderConfigContext() {
-        const repoBaseName = currentConfig.activeRepo ? currentConfig.activeRepo.split(/[/\\]/).filter(Boolean).pop() : 'Not Set';
+        const repoPath = currentConfig.activeRepoContext?.canonicalRepositoryPath || currentConfig.activeRepoPath || currentConfig.activeRepo;
+        const repoBaseName = repoPath?.split(/[/\\]/).filter(Boolean).pop() || 'Not Set';
         const csvBaseName = currentConfig.activeCsv ? currentConfig.activeCsv.split(/[/\\]/).filter(Boolean).pop() : 'Not Set';
         const repoCtx = currentConfig.activeRepoContext;
 
+        if (inputScanTargetPath) inputScanTargetPath.value = currentConfig.scanTarget || '';
+        updateSelectedTargetDisplay(currentConfig.scanTarget, currentConfig.scanTargetIsFolder);
         if (displayRepoName) {
             displayRepoName.textContent = currentConfig.executionMode === 'LOCAL_DEVELOPMENT' ? `${repoBaseName} [LOCAL_DEVELOPMENT]` : repoBaseName;
             displayRepoName.title = currentConfig.activeRepoPath || currentConfig.activeRepo || 'No repository selected';
@@ -1657,6 +1685,11 @@
         if (!evt) return;
 
         // Protect against cross-finding or stale sequence events overwriting newer UI state
+        if (!selectedVulnerability && evt.findingId) {
+            const finding = allVulnerabilities.find(item => item.Vulnerability_ID === evt.findingId);
+            if (evt.type !== 'RUN_STARTED' || !finding) return;
+            selectVulnerability(finding, false);
+        }
         if (evt.findingId && selectedVulnerability && evt.findingId !== selectedVulnerability.Vulnerability_ID) {
             return;
         }
@@ -1692,7 +1725,12 @@
         switch (evt.type) {
             case 'RUN_STARTED':
                 isRemediating = true;
-                if (currentDetails && evt.runId) currentDetails.runId = evt.runId;
+                if (currentDetails && evt.runId) {
+                    currentDetails.runId = evt.runId;
+                    currentDetails.presentationStatus = 'In Progress';
+                    currentDetails.workflowLifecycle = 'IN_PROGRESS';
+                }
+                updateActiveRunView(selectedVulnerability);
                 if (idx >= 0) setStageStatus(idx, 'in_progress', evt.summary || 'Run started...');
                 if (headerRunIndicator) headerRunIndicator.style.display = 'flex';
                 if (headerRunText) headerRunText.textContent = `Run ${evt.runId ? evt.runId.slice(0, 8) : ''} Active`;
@@ -1700,6 +1738,8 @@
 
             case 'RETRY_STARTED':
                 isRemediating = true;
+                if (currentDetails) currentDetails.presentationStatus = 'In Progress';
+                updateActiveRunView(selectedVulnerability);
                 if (headerRunIndicator) headerRunIndicator.style.display = 'flex';
                 if (headerRunText) headerRunText.textContent = `Retry Attempt #${evt.attemptNumber || '?'} (Stage ${evt.stageNumber || ''})`;
                 if (activeRunSummaryStage) activeRunSummaryStage.textContent = `Retrying Stage ${evt.stageNumber || ''}`;
@@ -1716,6 +1756,8 @@
 
             case 'STAGE_START':
                 isRemediating = true;
+                if (currentDetails) currentDetails.presentationStatus = 'In Progress';
+                updateActiveRunView(selectedVulnerability);
                 if (idx >= 0) setStageStatus(idx, 'active', evt.summary || `Stage ${evt.stageNumber} executing...`);
                 if (headerRunIndicator) headerRunIndicator.style.display = 'flex';
                 if (headerRunText) headerRunText.textContent = `Stage ${evt.stageNumber} Active (${evt.stageId})`;
@@ -1753,22 +1795,29 @@
             case 'STAGE_BLOCKED': {
                 isRemediating = false;
                 const reason = evt.summary || evt.reason || evt.failureCategory || 'Prerequisite unavailable.';
+                if (currentDetails) {
+                    currentDetails.presentationStatus = evt.failureCategory === 'MANUAL_REVIEW_REQUIRED' ? 'Manual Review Required' : 'Blocked';
+                    currentDetails.workflowLifecycle = 'BLOCKED';
+                    currentDetails.failureCategory = evt.failureCategory || null;
+                    currentDetails.failureReason = reason;
+                }
+                updateActiveRunView(selectedVulnerability);
                 if (idx >= 0) setStageStatus(idx, 'blocked', reason);
                 if (headerRunIndicator) headerRunIndicator.style.display = 'none';
                 if (navActiveRunPulse) navActiveRunPulse.style.display = 'none';
                 if (activeRunSummaryStage) activeRunSummaryStage.textContent = evt.stageNumber ? `Stage ${evt.stageNumber} blocked` : 'Stage blocked';
-                if (activeRunSummaryStatus) activeRunSummaryStatus.textContent = 'Blocked';
                 showToast(reason, 'warning');
                 break;
             }
             case 'FINAL_GATE_BLOCKED':
                 isRemediating = false;
+                if (currentDetails) currentDetails.presentationStatus = 'Validation Failed';
+                updateActiveRunView(selectedVulnerability);
                 if (idx >= 0) setStageStatus(idx, 'blocked', evt.summary || 'Gate blocked — post-fix validation failed.');
                 if (finalGateCard) finalGateCard.style.display = 'none';
                 if (headerRunIndicator) headerRunIndicator.style.display = 'none';
                 if (navActiveRunPulse) navActiveRunPulse.style.display = 'none';
                 if (activeRunSummaryStage) activeRunSummaryStage.textContent = 'Stage 8 Blocked (Validation Failed)';
-                if (activeRunSummaryStatus) activeRunSummaryStatus.textContent = evt.validationOutcome || 'VALIDATION_FAILED';
                 if (currentDetails) {
                     currentDetails.findingState = 'VALIDATION_FAILED';
                     currentDetails.formalClosure = 'VALIDATION_FAILED';
@@ -1785,6 +1834,8 @@
 
             case 'GATE_REQUIRED':
                 isRemediating = false;
+                if (currentDetails) currentDetails.presentationStatus = 'Awaiting Patch Review';
+                updateActiveRunView(selectedVulnerability);
                 if (headerRunIndicator) headerRunIndicator.style.display = 'flex';
                 if (headerRunText) headerRunText.textContent = 'Awaiting Stage 4 Approval';
                 if (activeRunSummaryStage) activeRunSummaryStage.textContent = 'Stage 4 (Human Review Gate)';
@@ -1804,6 +1855,8 @@
 
             case 'FINAL_GATE_REQUIRED':
                 isRemediating = false;
+                if (currentDetails) currentDetails.presentationStatus = 'Awaiting Final Review';
+                updateActiveRunView(selectedVulnerability);
                 if (headerRunIndicator) headerRunIndicator.style.display = 'flex';
                 if (headerRunText) headerRunText.textContent = 'Awaiting Stage 8 Sign-off';
                 if (activeRunSummaryStage) activeRunSummaryStage.textContent = 'Stage 8 (Final Sign-off Gate)';
@@ -1818,15 +1871,15 @@
                 if (headerRunIndicator) headerRunIndicator.style.display = 'none';
                 if (navActiveRunPulse) navActiveRunPulse.style.display = 'none';
                 const resolvedOk = evt.isResolved === true && String(evt.validationOutcome || '').toUpperCase() === 'PASSED';
+                if (currentDetails) currentDetails.presentationStatus = resolvedOk ? 'Remediated' : 'Validation Failed';
+                updateActiveRunView(selectedVulnerability);
                 if (resolvedOk) {
                     if (activeRunSummaryStage) activeRunSummaryStage.textContent = 'Completed (Verified & Signed Off)';
-                    if (activeRunSummaryStatus) activeRunSummaryStatus.textContent = 'Remediated';
                     setStageStatus(idx >= 0 ? idx : 8, 'completed', 'Verified & Signed Off. Ready for Application Owner CI/CD.');
                     showToast(`Remediation verified & signed off for ${evt.vulnerabilityId}.`, 'success');
                 } else {
                     const bannerTxt = evt.terminalBanner || 'Workflow Ended — Validation Failed';
                     if (activeRunSummaryStage) activeRunSummaryStage.textContent = bannerTxt;
-                    if (activeRunSummaryStatus) activeRunSummaryStatus.textContent = evt.validationOutcome || 'VALIDATION_FAILED';
                     if (finalGateCard) finalGateCard.style.display = 'none';
                     setStageStatus(idx >= 0 ? idx : 8, 'failed', bannerTxt);
                     showToast(`${evt.vulnerabilityId}: ${bannerTxt}`, 'warning');
@@ -1841,10 +1894,11 @@
 
             case 'WORKFLOW_FAILED':
                 isRemediating = false;
+                if (currentDetails) currentDetails.presentationStatus = evt.executionState === 'BLOCKED' ? 'Blocked' : 'Execution Failed';
+                updateActiveRunView(selectedVulnerability);
                 if (headerRunIndicator) headerRunIndicator.style.display = 'none';
                 if (navActiveRunPulse) navActiveRunPulse.style.display = 'none';
                 if (activeRunSummaryStage) activeRunSummaryStage.textContent = evt.failedStage ? `${evt.executionState === 'BLOCKED' ? 'Blocked' : 'Failed'} at Stage ${evt.failedStage}` : (evt.executionState === 'BLOCKED' ? 'Blocked' : 'Failed');
-                if (activeRunSummaryStatus) activeRunSummaryStatus.textContent = evt.failureCategory || 'Failed';
                 if (idx >= 0) {
                     setStageStatus(idx, evt.executionState === 'BLOCKED' ? 'blocked' : 'failed', evt.reason || evt.failureCategory || 'Execution failed.');
                 } else if (evt.failedStage && currentDetails?.stages) {
@@ -1960,7 +2014,9 @@
         let testDurationCount = 0;
         let approvalWaitCount = 0;
 
+        const visibleFindingIds = new Set(data.map(finding => finding.Vulnerability_ID));
         detailsCache.forEach(det => {
+            if (!visibleFindingIds.has(det.vulnerabilityId) || det.presentationStatus === 'Historical Remediation') return;
             if (det.timings) {
                 if (det.timings.totalDurationSec !== null && det.timings.totalDurationSec !== undefined) {
                     totalDurationSum += det.timings.totalDurationSec;
@@ -2047,7 +2103,7 @@
 
         // Update nav counters
         if (navCountVulns) navCountVulns.textContent = total;
-        if (navCountReview) navCountReview.textContent = review;
+        if (navCountReview) navCountReview.textContent = allVulnerabilities.filter(v => v.GCAC_Approval_Eligible || v.GCAC_Final_Approval_Eligible).length;
 
         // Mini KPI cards
         if (miniKpiTotal) miniKpiTotal.textContent = total;
@@ -2148,6 +2204,60 @@
 
         // 4. Average Stage Durations (Horizontal Bar Chart)
         renderStageDurationChart();
+        const details = [...new Set(data.map(finding => finding.Vulnerability_ID))]
+            .map(id => detailsCache.get(id)).filter(Boolean);
+        renderTokenUsageChart(details);
+        renderConfidenceChart(details);
+    }
+
+    function renderEvidenceBars(id, rows, caption, emptyMessage) {
+        const container = document.getElementById(id);
+        if (!container) return;
+        if (!rows.length) {
+            container.innerHTML = `<div class="empty-state"><p>${escapeHtml(emptyMessage)}</p></div>`;
+            return;
+        }
+        const max = Math.max(1, ...rows.map(row => row.count));
+        container.innerHTML = `
+            <div class="dashboard-evidence-chart">
+                ${rows.map(({ label, count, colorClass }) => `
+                    <div class="chart-bar-row">
+                        <span class="chart-bar-label">${escapeHtml(label)}</span>
+                        <div class="chart-bar-track" aria-hidden="true">
+                            <div class="chart-bar-fill ${colorClass}" data-bar-width="${100 * count / max}%"></div>
+                        </div>
+                        <span class="chart-bar-val">${count.toLocaleString()}</span>
+                    </div>`).join('')}
+                <div class="u-font-11 u-text-secondary">${escapeHtml(caption)}</div>
+            </div>`;
+        applyDynamicStyles(container);
+    }
+
+    function renderTokenUsageChart(details) {
+        const requests = details.flatMap(detail => detail.runState?.providerRequests || []);
+        const { reported, estimated, unavailable } = summarizeTokenUsage(requests);
+        const rows = [
+            { label: 'Reported input', count: reported.input, colorClass: 'legend-bg-info' },
+            { label: 'Reported output', count: reported.output, colorClass: 'legend-bg-success' },
+            { label: 'Estimated input', count: estimated.input, colorClass: 'legend-bg-accent' },
+            { label: 'Estimated output', count: estimated.output, colorClass: 'legend-bg-stage4' }
+        ].filter(row => row.count !== null);
+        renderEvidenceBars('chartTokenUsageContainer', rows,
+            `Latest runs for filtered findings · ${requests.length} requests · ${unavailable} with incomplete or unavailable counts`,
+            requests.length ? `Token counts unavailable for ${requests.length} recorded requests.` : 'Token usage will appear after a model request is recorded.');
+    }
+
+    function renderConfidenceChart(details) {
+        const results = details.filter(detail => detail.runState?.runId && detail.evidenceChecklist)
+            .map(detail => detail.evidenceChecklist.recommendation);
+        const rows = [
+            { label: 'Ready for review', count: results.filter(result => result === 'READY_FOR_REVIEW').length, colorClass: 'legend-bg-success' },
+            { label: 'Review required', count: results.filter(result => result === 'REVIEW_REQUIRED').length, colorClass: 'legend-bg-warning' },
+            { label: 'Blocked', count: results.filter(result => result === 'BLOCKED').length, colorClass: 'legend-bg-danger' }
+        ];
+        renderEvidenceBars('chartConfidenceContainer', results.length ? rows : [],
+            'Latest runs for filtered findings. Open a finding to review its score and individual checks.',
+            'Validation results will appear once evidence is recorded.');
     }
 
     function renderActivityTrendChart(data) {
@@ -2543,6 +2653,7 @@
         list.forEach(v => {
             const tr = document.createElement('tr');
             tr.className = 'vuln-row';
+            tr.dataset.findingId = v.Vulnerability_ID;
             if (selectedVulnerability && selectedVulnerability.Vulnerability_ID === v.Vulnerability_ID) {
                 tr.classList.add('active');
             }
@@ -2602,12 +2713,39 @@
         });
     }
 
+    function clearInspector() {
+        detailPanel.classList.remove('visible');
+        vulnWorkspaceLayout.classList.remove('with-detail');
+        document.querySelectorAll('.vuln-row').forEach(row => row.classList.remove('active'));
+        if (activeRunsStepper) activeRunsStepper.replaceChildren();
+        if (activeRunsTerminal) activeRunsTerminal.replaceChildren();
+        if (headerRunIndicator) headerRunIndicator.style.display = 'none';
+        if (navActiveRunPulse) navActiveRunPulse.style.display = 'none';
+        if (activeRunVulnTitle) activeRunVulnTitle.textContent = 'Active Remediation Pipeline';
+        if (activeRunVulnSubtitle) activeRunVulnSubtitle.textContent = 'Select a finding to view its workflow.';
+        if (activeRunStatusPill) activeRunStatusPill.textContent = 'Idle';
+        for (const field of [activeRunSummaryId, activeRunSummaryStage, activeRunSummaryStatus, activeRunSummaryFiles, activeRunSummaryTests, activeRunSummaryRetries]) {
+            if (field) field.textContent = '—';
+        }
+        selectedVulnerability = null;
+        currentDetails = null;
+        isRemediating = false;
+    }
+
     function selectVulnerability(v, requestDetails = true) {
+        const changed = selectedVulnerability?.Vulnerability_ID !== v.Vulnerability_ID;
         selectedVulnerability = v;
+        if (changed) {
+            currentDetails = detailsCache.get(v.Vulnerability_ID) || { vulnerabilityId: v.Vulnerability_ID };
+            isRemediating = currentDetails.workflowLifecycle === 'IN_PROGRESS';
+            if (headerRunIndicator) headerRunIndicator.style.display = 'none';
+            if (activeRunsTerminal) activeRunsTerminal.replaceChildren();
+            renderInspectorDetails(currentDetails);
+        }
 
         // Highlight active row in table
         document.querySelectorAll('.vuln-row').forEach(r => r.classList.remove('active'));
-        const matchingRow = Array.from(document.querySelectorAll('.vuln-row')).find(r => r.innerHTML.includes(v.Vulnerability_ID));
+        const matchingRow = Array.from(document.querySelectorAll('.vuln-row')).find(row => row.dataset.findingId === v.Vulnerability_ID);
         if (matchingRow) matchingRow.classList.add('active');
 
         // Populate Inspector Header
@@ -2671,17 +2809,21 @@
 
     function updateActiveRunView(v) {
         if (!v) return;
+        const details = currentDetails?.vulnerabilityId === v.Vulnerability_ID ? currentDetails : null;
+        const status = isRemediating ? 'In Progress' : (details?.presentationStatus || v.Remediation_Status || 'Pending');
         if (activeRunVulnTitle) activeRunVulnTitle.textContent = `${v.Vulnerability_ID} — ${v.Title}`;
-        if (activeRunVulnSubtitle) activeRunVulnSubtitle.textContent = `${v.Severity} Severity • ${v.Application_Name || ''} • ${v.Repository || ''}`;
+        const runRepository = details?.findingContext?.repositoryRoot || details?.finding?.Repository_Root || v.Repository_Root || v.Repository || '';
+        if (activeRunVulnSubtitle) activeRunVulnSubtitle.textContent = [`${v.Severity} Severity`, v.Application_Name, runRepository].filter(Boolean).join(' · ');
         if (activeRunSummaryId) activeRunSummaryId.textContent = v.Vulnerability_ID;
-        if (activeRunSummaryStage) activeRunSummaryStage.textContent = isRemediating ? 'Executing 9-Stage Pipeline' : (v.Remediation_Status || 'Ready');
+        if (activeRunSummaryStage) activeRunSummaryStage.textContent = isRemediating ? 'Executing 9-Stage Pipeline' : status;
         if (activeRunSummaryFiles) activeRunSummaryFiles.textContent = v.Files_Changed ? v.Files_Changed.split(';').length + ' File(s)' : (v.Location_Path ? '1 File' : '--');
-        if (activeRunSummaryTests) activeRunSummaryTests.textContent = v.Test_Status || (v.Final_Validation_Status === 'PASS' ? 'PASS (1/1)' : 'Pending');
+        if (activeRunSummaryTests) activeRunSummaryTests.textContent = details?.validation?.summary ||
+            details?.baselineValidation?.summary || v.Test_Status || 'Pending';
         const cached = detailsCache.get(v.Vulnerability_ID);
         const rCount = Number(cached?.retryCount ?? cached?.runState?.retryCount ?? 0);
         const rMax = Number(cached?.retryEligibility?.maxRetries ?? 3);
         if (activeRunSummaryRetries) activeRunSummaryRetries.textContent = `${rCount} of ${rMax}`;
-        if (activeRunSummaryStatus) activeRunSummaryStatus.textContent = v.Remediation_Status || 'Ready';
+        if (activeRunSummaryStatus) activeRunSummaryStatus.textContent = status;
         if (activeRunSandboxBackend && currentSandboxState) {
             activeRunSandboxBackend.textContent = currentSandboxState.sandboxAvailable
                 ? `CONTAINER (${currentSandboxState.selectedRuntime || 'container'})`
@@ -2690,7 +2832,7 @@
         if (activeRunToolchainPolicy) {
             activeRunToolchainPolicy.textContent = v.Technology ? `${v.Technology} / NO_NETWORK` : 'NO_NETWORK';
         }
-        if (activeRunStatusPill) activeRunStatusPill.textContent = isRemediating ? 'In Progress' : (v.Remediation_Status || 'Idle');
+        if (activeRunStatusPill) activeRunStatusPill.textContent = status;
     }
 
     function renderSandboxStatus(info) {
@@ -2748,6 +2890,19 @@
             ? 'Provider for this run: ' + [identity.id === 'copilot' ? 'Copilot' : identity.id, identity.model, proposal?.kind === 'DOTNET_REPAIR_RECIPE' ? '.NET repair recipe' : ''].filter(Boolean).join(' · ') : '';
         if (!details) return;
 
+        const state = details.runState || {};
+        const requests = state.providerRequests || [];
+        const usage = document.getElementById('runUsage');
+        const { reported, estimated, unavailable } = summarizeTokenUsage(requests);
+        if (usage) usage.textContent = [
+            [state.isolatedWorkspace?.sourceBranch, state.baseCommitHash || state.isolatedWorkspace?.baseCommitSha].filter(Boolean).join(' @ '),
+            requests.length ? requests.length + ' recorded model requests' : 'Model usage unavailable',
+            reported.input !== null || reported.output !== null ? `Reported tokens · input ${reported.input ?? 'unavailable'} · output ${reported.output ?? 'unavailable'}` : '',
+            estimated.input !== null || estimated.output !== null ? `Estimated tokens · input ${estimated.input ?? 'unavailable'} · output ${estimated.output ?? 'unavailable'}` : '',
+            unavailable ? `${unavailable} requests with incomplete or unavailable token counts` : '',
+            ...requests.map(r => `${r.operation}${r.completed === false ? ' (failed)' : ''} · ${r.provider} / ${r.model} · input ${r.usage?.prompt_tokens ?? 'unavailable'} tokens · output ${r.usage?.completion_tokens ?? 'unavailable'} tokens${r.usageSource === 'estimated' ? ' (estimated)' : ''} · ${r.durationMs == null ? 'duration unavailable' : r.durationMs + ' ms'}`)
+        ].filter(Boolean).join('\n');
+
         // 1. Render Stepper
         if (pipelineStepper) {
             pipelineStepper.innerHTML = '';
@@ -2756,7 +2911,6 @@
             let showGate4 = false;
             let showGate6 = false;
             let hasFailure = false;
-            let allDone = stages.length > 0;
 
             stages.forEach((stage, idx) => {
                 const li = document.createElement('li');
@@ -2766,15 +2920,12 @@
                 const stageNum = stage.stageNumber || stage.number || (idx + 1);
                 let icon = stageNum;
                 if (status === 'completed') icon = '✓';
-                else if (status === 'failed') { icon = '✕'; hasFailure = true; allDone = false; }
-                else if (status === 'blocked' || status === 'blocked_by_prerequisite') { icon = '!'; allDone = false; }
+                else if (status === 'failed') { icon = '✕'; hasFailure = true; }
+                else if (status === 'blocked' || status === 'blocked_by_prerequisite') icon = '!';
                 else if (status === 'awaiting_review') {
                     icon = '!';
-                    allDone = false;
                     if (stage.id === 'human-gate') showGate4 = true;
                     if (stage.id === 'final-human-gate') showGate6 = true;
-                } else if (status === 'in_progress' || status === 'active' || status === 'pending' || status === 'not_started') {
-                    allDone = false;
                 }
 
                 const rawName = String(stage.name || stage.label || `Stage ${stageNum}`);
@@ -2817,8 +2968,10 @@
                     copilotHandoffBanner.className = 'scan-coverage-banner u-mb-8';
                     copilotHandoffBanner.textContent = details.handoff?.note ||
                         'HANDED_OFF_TO_COPILOT / AWAITING_VERIFIED_RESULT: Copilot Chat opened. Run @vulnerability-orchestrator in Copilot Chat, then click Sync Status if needed.';
-                } else if (details.terminalBanner && (valFailed || isStage3Blocked)) {
-                    copilotHandoffBanner.className = 'scan-coverage-banner error u-mb-8';
+                } else if (details.terminalBanner && (valFailed || isStage3Blocked ||
+                    details.workflowLifecycle === 'BLOCKED' || details.presentationStatus === 'Historical Remediation')) {
+                    copilotHandoffBanner.className = details.presentationStatus === 'Historical Remediation'
+                        ? 'scan-coverage-banner u-mb-8' : 'scan-coverage-banner error u-mb-8';
                     copilotHandoffBanner.textContent = details.terminalBanner +
                         ((details.failureCategory || details.runState?.failureCategory) === 'PATCH_INVALID'
                             ? ' No approval request exists: proposal validation failed. Generate a valid proposal before Stage 4 approval becomes available.' : '');
@@ -2830,33 +2983,9 @@
 
             // Overall status badge
             if (pipelineOverallStatus) {
-                const isOverallBlocked = details.status === 'BLOCKED' || details.workflowLifecycle === 'BLOCKED' || stages.some(stage => stage.status === 'blocked') || isStage3Blocked;
-                if (details.workflowLifecycle === 'HANDED_OFF_TO_COPILOT' || details.findingState === 'AWAITING_VERIFIED_RESULT') {
-                    pipelineOverallStatus.textContent = 'Awaiting Verified Result';
-                    pipelineOverallStatus.className = 'badge badge-status-review';
-                } else if (isOverallBlocked) {
-                    pipelineOverallStatus.textContent = 'Blocked';
-                    pipelineOverallStatus.className = 'badge badge-status-blocked';
-                } else if (valFailed) {
-                    pipelineOverallStatus.textContent = details.findingState === 'COULD_NOT_RUN' ? 'Could Not Run'
-                        : details.securityValidationOutcome === 'FAILED' || details.findingState === 'VALIDATION_FAILED' ? 'Validation Failed' : 'Execution Failed';
-                    pipelineOverallStatus.className = 'badge badge-status-failed';
-                } else if (allDone && details.formalClosure === 'RESOLVED_CLOSED') {
-                    pipelineOverallStatus.textContent = 'Remediated';
-                    pipelineOverallStatus.className = 'badge badge-status-remediated';
-                } else if (showGate4 || showGate6) {
-                    pipelineOverallStatus.textContent = 'Awaiting Gate';
-                    pipelineOverallStatus.className = 'badge badge-status-review';
-                } else if (stages.some(stage => stage.status === 'active' || stage.status === 'in_progress')) {
-                    pipelineOverallStatus.textContent = 'In Progress';
-                    pipelineOverallStatus.className = 'badge badge-status-active';
-                } else if (allDone) {
-                    pipelineOverallStatus.textContent = 'Concluded';
-                    pipelineOverallStatus.className = 'badge badge-status-pending';
-                } else {
-                    pipelineOverallStatus.textContent = 'Ready';
-                    pipelineOverallStatus.className = 'badge badge-status-pending';
-                }
+                const status = details.presentationStatus || selectedVulnerability?.Remediation_Status || 'Pending';
+                pipelineOverallStatus.textContent = status;
+                pipelineOverallStatus.className = `badge ${getStatusBadgeClass(status)}`;
             }
 
             // Gate Banners & Failure panel
@@ -2928,7 +3057,8 @@
                     if (failureSummaryText) {
                         failureSummaryText.textContent = retryState.failureReason;
                     }
-                    const publicationFailed = retryState.failedStage === 9 && retryState.failureCategory === 'GITHUB_PUBLICATION_FAILED';
+                    const publicationFailed = retryState.failedStage === 9 &&
+                        ['GITHUB_PUBLICATION_FAILED', 'AZURE_PUBLICATION_FAILED'].includes(retryState.failureCategory);
                     btnCloseLocallyAfterPublicationFailure?.classList.toggle('u-hidden', !publicationFailed);
                     if (btnRetryStage) {
                         btnRetryStage.textContent = publicationFailed ? 'Retry Publication' : 'Retry Stage (Transient)';
@@ -2979,7 +3109,6 @@
                 : '<div class="empty-state"><p>No audit report generated yet. Run remediation to produce Shared Markdown evidence.</p></div>';
         }
 
-        if (details.runState?.executionMode === 'LOCAL_DEVELOPMENT' && details.runState.localOutcome && activeRunSummaryStatus) activeRunSummaryStatus.textContent = `LOCAL_DEVELOPMENT — ${details.runState.localOutcome}`;
         renderDiffView(details.patchDiff);
         renderTestEvidenceView(details);
         if (valContent && details.runState?.executionMode === 'LOCAL_DEVELOPMENT' && details.runState.failedStage === 3 &&
@@ -3021,7 +3150,7 @@
 
     function renderTestEvidenceView(details) {
         if (!valContent) return;
-        const val = details.validation || details.diagnostics || null;
+        const val = details.runState?.postFixValidation || details.validation || details.diagnostics || null;
         const baseVal = details.baselineValidation || null;
         const reScan = details.reScanVerification || null;
         const sec = details.securityReview || null;
@@ -3099,6 +3228,15 @@
                     </div>
                 </div>
 
+                <div class="u-mb-16">
+                    <div class="u-fw-700">What was checked</div>
+                    ${baseVal ? `<p><strong>Before the fix</strong> ${escapeHtml(describeTestRun(baseVal, true))}</p>` : ''}
+                    ${val ? `<p><strong>After the fix</strong> ${escapeHtml(describeTestRun(val, false))}</p>` : ''}
+                    ${reScan ? '<p><strong>Security re-scan</strong> The scanner checks whether the original finding is still present in the scanned scope and looks for new findings there.</p>' : ''}
+                    ${(primaryVal?.testCases?.length || primaryVal?.testSuites?.length) ? `<ul>${(primaryVal.testCases?.length
+                        ? primaryVal.testCases.map(test => test.testName)
+                        : primaryVal.testSuites.map(test => test.name)).filter(Boolean).slice(0, 5).map(name => `<li>${escapeHtml(name)}</li>`).join('')}</ul>` : ''}
+                </div>
                 <dl class="diagnostic-detail-grid">
                     <dt>Stage</dt><dd>${escapeHtml(primaryVal?.stage || (val ? 'Post-fix bench test' : 'Baseline security test'))} (${escapeHtml(primaryVal?.testPhase || (val ? 'POST_FIX_TEST' : 'BASELINE_SECURITY_TEST'))})</dd>
                     <dt>Command</dt><dd><code>${escapeHtml(primaryVal?.command || 'N/A')}</code></dd>
@@ -3111,6 +3249,12 @@
                     ${baseVal && val ? `<dt>Baseline vs post-fix</dt><dd>${escapeHtml(baseVal.status || 'N/A')} (${escapeHtml(String(baseVal.testsPassed ?? 'unknown'))} passed, ${escapeHtml(String(baseVal.testsFailed ?? 'unknown'))} failed) → ${escapeHtml(summary.statusLabel)}</dd>` : ''}
                     ${reScan ? `<dt>Post-fix re-scan</dt><dd><strong>${escapeHtml(reScan.status || 'Not verified')}</strong> · ${escapeHtml(reScan.reason || '')}</dd>` : ''}
                 </dl>
+                ${[['Baseline', baseVal], ['Post-fix', val]].map(([phase, run]) => run ? `<details><summary>${phase} test details</summary>
+                    <pre>${escapeHtml([run.command, run.summary, run.rootError,
+                        ...(run.testSuites || []).map(s => `${s.name} · ${s.total} tests, ${s.failures} failures, ${s.errors} errors, ${s.skipped} skipped`), ...(run.testCases?.length ? run.testCases : run.testFailures || []).map(t => [t.testName, t.outcome, t.duration, t.error].filter(Boolean).join(' · ')),
+                        run.testCases?.length ? '' : 'Complete test names unavailable in this result.'].filter(Boolean).join('\n'))}</pre>
+                    ${(run.stdout || run.stderr) ? `<details><summary>Test runner output</summary><pre>${escapeHtml([run.stdout, run.stderr].filter(Boolean).join('\n'))}</pre></details>` : ''}
+                    ${Object.entries(run.outputArtifacts || {}).filter(([name, artifact]) => /\.(trx|xml)$/i.test(name) && typeof artifact?.content === 'string').map(([name, artifact]) => `<details><summary>Raw report · ${escapeHtml(name)}</summary><pre>${escapeHtml(artifact.content)}</pre></details>`).join('')}</details>` : '').join('')}
                 <dl class="sandbox-meta-strip">
                     <dt>Execution backend</dt><dd>${escapeHtml(sandboxBadgeText)} · ${escapeHtml(backendText)}</dd>
                     <dt>Toolchain profile</dt><dd><code>${escapeHtml(profileText)}</code></dd>
@@ -3121,11 +3265,12 @@
                 <div class="evidence-checklist-card">
                     <div class="u-flex-between u-mb-8">
                         <div>
-                            <div class="u-fw-700">Evidence Verification Checklist</div>
+                            <div class="u-fw-700">Validation confidence ${Number.isInteger(checklist?.confidenceScore) ? checklist.confidenceScore + '%' : 'unavailable'}</div>
                             <div class="u-font-11 u-text-secondary">${escapeHtml(checklist ? checklist.completionSummary : 'Checklist will compute once validation artifacts are collected')}</div>
                         </div>
                         <span class="badge ${recClass}">${escapeHtml(checklist ? checklist.recommendation : (sec?.rating || 'UNVERIFIED'))}</span>
                     </div>
+                    <div class="u-font-11 u-text-secondary u-mb-8">The score is the percentage of applicable evidence checks passed. Review failed and missing checks and any manual controls before using the patch.</div>
                     ${checklist?.finalReviewStatus ? `<div class="u-font-12 u-fw-600 u-mb-8">${escapeHtml(checklist.finalReviewStatus)}</div>` : ''}
                     <div class="checklist-rows">${checklistRowsHtml || '<div class="u-font-12 u-text-muted">No verification checks executed yet.</div>'}</div>
                     ${secretActionsHtml}
@@ -3201,7 +3346,7 @@
     function renderReviewQueueView() {
         if (!reviewQueueCardsList) return;
 
-        const queueItems = allVulnerabilities.filter(v => v.GCAC_Approval_Eligible === true);
+        const queueItems = allVulnerabilities.filter(v => v.GCAC_Approval_Eligible === true || v.GCAC_Final_Approval_Eligible === true);
         if (queueTotalBadge) queueTotalBadge.textContent = `${queueItems.length} Finding${queueItems.length === 1 ? '' : 's'} Requiring Authorization`;
 
         if (queueItems.length === 0) {
@@ -3225,15 +3370,15 @@
                 </div>
 
                 <div class="review-card-body">
-                    <p><strong>Root Cause:</strong> ${escapeHtml(item.Agent_Code_Analysis_Output || 'Identified untrusted data flow at ' + (item.Location_Path || 'target file') + ' (Line ' + (item.Line_Number || 1) + ').')}</p>
-                    <p class="u-mt-6"><strong>Proposed Fix:</strong> ${escapeHtml(item.Remediation_Guidance || 'Apply secure parameterized modification.')}</p>
+                    <p><strong>Root Cause:</strong> ${escapeHtml(item.Agent_Code_Analysis_Output || item.Title || 'See the run evidence.')}</p>
+                    <p class="u-mt-6"><strong>Proposed Fix:</strong> ${escapeHtml(item.Remediation_Guidance || 'Review the proposed diff for ' + (item.GCAC_Target_File || item.Location_Path || 'the target file'))}</p>
                 </div>
 
                 <div class="review-card-actions">
-                    <button class="btn btn-success btn-sm btn-queue-approve" data-run="${escapeHtml(item.GCAC_Run_ID)}" data-diff="${escapeHtml(item.GCAC_Diff_SHA256)}" data-id="${escapeHtml(item.Vulnerability_ID)}">
-                        ✓ Authorize &amp; Proceed to Testing
+                    <button class="btn btn-success btn-sm btn-queue-approve" data-final="${item.GCAC_Final_Approval_Eligible === true}" data-run="${escapeHtml(item.GCAC_Run_ID)}" data-diff="${escapeHtml(item.GCAC_Diff_SHA256)}" data-id="${escapeHtml(item.Vulnerability_ID)}">
+                        ✓ ${item.GCAC_Final_Approval_Eligible ? "Review final sign-off" : "Authorize and proceed to testing"}
                     </button>
-                    <button class="btn btn-secondary btn-sm btn-queue-reject" data-id="${escapeHtml(item.Vulnerability_ID)}">
+                    <button class="btn btn-secondary btn-sm btn-queue-reject" data-final="${item.GCAC_Final_Approval_Eligible === true}" data-id="${escapeHtml(item.Vulnerability_ID)}">
                         Request Changes / Reject
                     </button>
                     <button class="btn btn-secondary btn-sm btn-queue-inspect" data-id="${escapeHtml(item.Vulnerability_ID)}">
@@ -3246,14 +3391,14 @@
         reviewQueueCardsList.querySelectorAll('.btn-queue-approve').forEach(btn => {
             btn.addEventListener('click', () => {
                 const id = btn.getAttribute('data-id');
-                postToHost({ command: 'approveRemediation', vulnerabilityId: id, runId: btn.dataset.run, diff: btn.dataset.diff });
+                postToHost({ command: btn.dataset.final === 'true' ? 'approveFinalGate' : 'approveRemediation', vulnerabilityId: id, runId: btn.dataset.run, diff: btn.dataset.diff });
             });
         });
 
         reviewQueueCardsList.querySelectorAll('.btn-queue-reject').forEach(btn => {
             btn.addEventListener('click', () => {
                 const id = btn.getAttribute('data-id');
-                postToHost({ command: 'rejectRemediation', vulnerabilityId: id });
+                postToHost({ command: btn.dataset.final === 'true' ? 'rejectFinalGate' : 'rejectRemediation', vulnerabilityId: id });
             });
         });
 
@@ -3337,13 +3482,14 @@
     // --------------------------------------------------------------------------
     function triggerScanExecution() {
         const scannerIds = [];
-        if (document.getElementById('chkCandidate')?.checked) scannerIds.push('ai-candidate');
+        if (document.getElementById('chkTrivy')?.checked) scannerIds.push('trivy');
         if (document.getElementById('chkOsv')?.checked) scannerIds.push('osv');
         if (chkScanSecrets && chkScanSecrets.checked) scannerIds.push('secrets-config-scanner');
         if (chkScanDotnet && chkScanDotnet.checked) scannerIds.push('dotnet-security-scanner');
         if (chkScanNuget && chkScanNuget.checked) scannerIds.push('nuget-audit-scanner');
         if (chkScanCodeql && chkScanCodeql.checked) scannerIds.push('codeql-scanner');
 
+        if (chkAssisted?.checked) scannerIds.splice(0, scannerIds.length, 'ai-assisted');
         if (scannerIds.length === 0) {
             showToast('Please select at least one scanner adapter', 'warning');
             return;
@@ -3526,9 +3672,6 @@
                 <span class="scanner-meta-label u-ml-12">Targets:</span>
                 <span class="scanner-meta-val font-mono">${escapeHtml((s.languages || ['csharp']).join(', '))}</span>
             </div>`;
-            const codeqlWarning = isCodeql && isNotInstalled
-                ? `<div class="u-mt-6 u-font-11 u-text-warning">⚠ Run <code>node scripts/setup-codeql.js</code> to enable semantic analysis.</div>`
-                : '';
 
             card.innerHTML = `
                 <div class="scanner-card-header">
@@ -3540,43 +3683,17 @@
                 </div>
                 <div class="scanner-card-body">
                     <p class="scanner-card-desc">${escapeHtml(s.description || 'Static analysis and security verification module.')}</p>
-                    ${codeqlWarning}
+                    ${(isCodeql || s.id === 'trivy') && isNotInstalled ? '<button class="btn btn-primary btn-sm scanner-install">Install ' + (isCodeql ? 'CodeQL' : 'Trivy') + '</button>' : ''}
                     ${isCodeql && isNotInstalled ? '' : metaRow}
                 </div>
             `;
+            card.querySelector('.scanner-install')?.addEventListener('click', event => {
+                event.currentTarget.disabled = true;
+                event.currentTarget.textContent = 'Installing...';
+                postToHost({ command: isCodeql ? 'installCodeql' : 'installTrivy' });
+            });
             scannersCardsGrid.appendChild(card);
         });
-    }
-
-    /**
-     * Handles the CODEQL_STATUS message from the extension host.
-     * Updates the CodeQL status panel in the Local Scanners view.
-     */
-    function handleCodeqlStatus(data) {
-        if (!codeqlStatusBadge) return;
-
-        if (data.available) {
-            codeqlStatusBadge.className = 'badge badge-success';
-            codeqlStatusBadge.textContent = 'Installed';
-            if (codeqlStatusText) codeqlStatusText.textContent = `GitHub CodeQL CLI v${data.version || 'unknown'} detected and ready.`;
-            if (codeqlInstallGuide)  codeqlInstallGuide.style.display  = 'none';
-            if (codeqlInstalledInfo) codeqlInstalledInfo.style.display = 'block';
-            if (codeqlVersionDisplay) codeqlVersionDisplay.textContent = data.version || 'unknown';
-            if (codeqlBinaryDisplay)  codeqlBinaryDisplay.textContent  = data.binaryPath || 'system PATH';
-        } else {
-            codeqlStatusBadge.className = 'badge badge-warning';
-            codeqlStatusBadge.textContent = 'Not Installed';
-            if (codeqlStatusText) codeqlStatusText.textContent = 'CodeQL CLI is not installed. Semantic data-flow analysis is unavailable.';
-            if (codeqlInstallGuide)  codeqlInstallGuide.style.display  = 'block';
-            if (codeqlInstalledInfo) codeqlInstalledInfo.style.display = 'none';
-            if (codeqlInstallCmd) {
-                const localPath = data.localBinPath || '';
-                const installNote = localPath
-                    ? `node scripts/setup-codeql.js  # installs to tools/codeql/`
-                    : 'node scripts/setup-codeql.js';
-                codeqlInstallCmd.textContent = installNote;
-            }
-        }
     }
 
     function renderScanHistory(history) {
@@ -3628,12 +3745,17 @@
 
         reportsItemsList.innerHTML = filtered.map(r => `
             <div class="report-item ${selectedReport && selectedReport.filePath === r.filePath ? 'active' : ''}" data-path="${escapeHtml(r.filePath)}">
+                <button class="btn btn-secondary btn-sm open-report-md">Open Markdown</button>
                 <div class="report-item-title">${escapeHtml(r.title || r.fileName)}</div>
                 <div class="report-item-sub">${escapeHtml(r.vulnerabilityId || '')} • ${(r.sizeBytes / 1024).toFixed(1)} KB</div>
             </div>
         `).join('');
 
         reportsItemsList.querySelectorAll('.report-item').forEach(item => {
+            item.querySelector('.open-report-md').addEventListener('click', event => {
+                event.stopPropagation();
+                postToHost({ command: 'openReportMarkdown', filePath: item.dataset.path });
+            });
             item.addEventListener('click', () => {
                 const p = item.getAttribute('data-path');
                 postToHost({ command: 'loadReportContent', filePath: p });
@@ -3728,7 +3850,9 @@
         if ((reviewRequired || '').toLowerCase() === 'true' || s.includes('review')) return 'badge-status-review';
         if (s === 'remediated' || s === 'completed' || s === 'pass') return 'badge-status-remediated';
         if (s === 'approved') return 'badge-status-approved';
+        if (s === 'historical remediation') return 'badge-status-approved';
         if (s.includes('progress')) return 'badge-status-inprogress';
+        if (s === 'blocked') return 'badge-status-blocked';
         if (s.includes('fail')) return 'badge-status-failed';
         return 'badge-status-pending';
     }

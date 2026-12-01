@@ -18,6 +18,25 @@ const {
 } = require('./runStateContract');
 const { buildEvidenceChecklist } = require('./evidenceChecklist');
 
+function getFindingStatus(finding, details) {
+    if (details?.integrityVerification?.status === 'TAMPERING_DETECTED') return 'Evidence Integrity Failed';
+    const state = details?.runState || details;
+    if (state?.localOutcome) return state.localOutcome;
+    if (state?.workflowLifecycle === WORKFLOW_LIFECYCLE.IN_PROGRESS || details?.workflowLifecycle === WORKFLOW_LIFECYCLE.IN_PROGRESS) return 'In Progress';
+    if (state?.status === 'MANUAL_REVIEW') return 'Manual Review Required';
+    if (state?.formalClosure === FORMAL_CLOSURE.VALIDATION_FAILED) return 'Validation Failed';
+    if (state?.formalClosure === FORMAL_CLOSURE.COULD_NOT_RUN || state?.workflowLifecycle === WORKFLOW_LIFECYCLE.BLOCKED) return 'Blocked';
+    if (state?.workflowLifecycle === WORKFLOW_LIFECYCLE.CANCELLED) return 'Cancelled';
+    if (state?.workflowLifecycle === WORKFLOW_LIFECYCLE.ERROR) return 'Execution Failed';
+    if (state?.formalClosure === FORMAL_CLOSURE.ROLLED_BACK) return 'Rolled Back';
+    if (state?.formalClosure === FORMAL_CLOSURE.RESOLVED_CLOSED) return details?.runState ? 'Remediated' : 'Historical Remediation';
+    if (state?.approvalDecision === APPROVAL_DECISION.PENDING_STAGE4) return 'Awaiting Patch Review';
+    if (state?.approvalDecision === APPROVAL_DECISION.PENDING_STAGE8) return 'Awaiting Final Review';
+    if (state?.findingState === FINDING_STATE.AWAITING_VERIFIED_RESULT ||
+        state?.workflowLifecycle === WORKFLOW_LIFECYCLE.HANDED_OFF_TO_COPILOT) return 'Awaiting Verified Result';
+    return finding?.Remediation_Status || 'Pending';
+}
+
 /**
  * Normalizes a vulnerability ID or filename token for safe, deterministic matching.
  * Handles hyphen-to-underscore conversions (e.g. VUL-POC-001 vs vul_poc_001)
@@ -490,17 +509,19 @@ function loadVulnerabilityDetails(workspaceRoot, vulnerabilityId) {
     // Extract detailed timing metrics from trace logs
     details.timings = extractTimingsFromTrace(details.traceLog);
 
-    // Deterministic evidence verification checklist (eliminates arbitrary confidence score)
-    if (details.hasEvidence || details.reportMarkdown || details.runState) {
+    // Rebuild verification evidence when loading reports, including older runs.
+    if (canonical?.evidenceChecklist?.confidenceScore !== undefined && details.integrityVerification?.status !== 'TAMPERING_DETECTED') {
+        details.evidenceChecklist = canonical.evidenceChecklist;
+    } else if (details.hasEvidence || details.reportMarkdown || details.runState) {
         details.evidenceChecklist = buildEvidenceChecklist({
             finding: details.finding || { Vulnerability_ID: vulnerabilityId },
             classification: details.classification,
-            rca: details.classification || null,
+            rca: canonical?.rca || details.classification || null,
             sourceToSinkEvidence: details.sourceToSinkEvidence,
             baselineValidation: details.baselineValidation,
             patchDiff: details.patchDiff,
             proposedDiffSha256: details.runState?.proposedDiffSha256 || details.approvalRecord?.proposedDiffSha256 || null,
-            approvalRecord: details.approvalRecord,
+            approvalRecord: canonical?.approvalRecord || details.approvalRecord,
             scopeVerification: details.runState?.scopeVerification || null,
             validation: details.validation || details.diagnostics || null,
             reScanVerification: details.reScanVerification,
@@ -512,6 +533,10 @@ function loadVulnerabilityDetails(workspaceRoot, vulnerabilityId) {
         });
     }
 
+    details.presentationStatus = getFindingStatus(undefined, details);
+    if (details.presentationStatus === 'Historical Remediation') {
+        details.terminalBanner = 'Historical remediation report. Current run verification is unavailable.';
+    }
     return details;
 }
 
@@ -1086,6 +1111,7 @@ function loadAllReports(workspaceRoot) {
 
 module.exports = {
     loadVulnerabilityDetails,
+    getFindingStatus,
     inferStageStatuses,
     extractTimingsFromTrace,
     loadAllReports,

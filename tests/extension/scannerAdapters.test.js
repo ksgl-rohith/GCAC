@@ -56,8 +56,8 @@ async function run() {
         controller.registerScanner(codeqlScanner);
 
         const scannersInfo = controller.getScannersInfo();
-        assert.strictEqual(scannersInfo.length, 6, 'Four local scanners and two opt-in providers must be registered');
-        assert.deepStrictEqual(scannersInfo.filter(s => controller.scanners.get(s.id).optIn).map(s => s.id).sort(), ['ai-candidate', 'osv']);
+        assert.strictEqual(scannersInfo.length, 7, 'Seven scanners must be registered');
+        assert.deepStrictEqual(scannersInfo.filter(s => controller.scanners.get(s.id).optIn).map(s => s.id).sort(), ['ai-assisted', 'osv', 'trivy']);
         assert(scannersInfo.some(s => s.id === 'secrets-config'));
         assert(scannersInfo.some(s => s.id === 'dotnet-security'));
         assert(scannersInfo.some(s => s.id === 'nuget-audit'));

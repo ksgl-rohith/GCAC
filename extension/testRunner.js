@@ -290,6 +290,7 @@ function parseTrxReport(xmlContent, context = {}) {
     const summaryMatch = /<ResultSummary\s+[^>]*outcome=["']([^"']+)["']/i.exec(trimmed);
     const overallOutcome = summaryMatch ? summaryMatch[1] : (failed > 0 ? 'Failed' : (total > 0 ? 'Completed' : 'NotExecuted'));
 
+    const testCases = [];
     const testFailures = [];
     const testResultRe = /<UnitTestResult\s+([^>]+?)(?:\/>|>(.*?)<\/UnitTestResult>)/gis;
     let trMatch;
@@ -301,6 +302,8 @@ function parseTrxReport(xmlContent, context = {}) {
         const testName = nameMatch ? nameMatch[1] : 'UnknownTest';
         const outcome = outcomeMatch ? outcomeMatch[1] : 'Unknown';
 
+        const duration = /\bduration=["']([^"']+)["']/i.exec(trAttrs)?.[1];
+        testCases.push({ testName, outcome, duration });
         if (outcome.toLowerCase() === 'failed') {
             const msgMatch = /<Message>(.*?)<\/Message>/is.exec(trBody);
             const msg = msgMatch ? msgMatch[1].trim() : '';
@@ -342,7 +345,7 @@ function parseTrxReport(xmlContent, context = {}) {
         machineStatus,
         failureCategory,
         rootError,
-        testFailures,
+        testCases, testFailures,
         provenance: {
             repositoryId: context.repositoryId || null,
             runId: context.runId || null,
@@ -357,9 +360,10 @@ function aggregateTrxReports(reports, context = {}) {
     const parsed = reports.map(report => parseTrxReport(report, context));
     const invalid = parsed.find(result => !result.valid);
     if (invalid) return invalid;
-    const aggregate = { ...parsed[0], testsTotal: 0, testsPassed: 0, testsFailed: 0, testsSkipped: 0, testFailures: [] };
+    const aggregate = { ...parsed[0], testsTotal: 0, testsPassed: 0, testsFailed: 0, testsSkipped: 0, testCases: [], testFailures: [] };
     for (const result of parsed) {
         for (const key of ['testsTotal', 'testsPassed', 'testsFailed', 'testsSkipped']) aggregate[key] += result[key];
+        for (const test of result.testCases) aggregate.testCases.push(test);
         aggregate.testFailures.push(...result.testFailures);
     }
     const failure = parsed.find(result => result.machineStatus === OUTCOME_STATUS.FAILED);
@@ -535,7 +539,8 @@ function parseMavenOutput(stdout, stderr, exitCode) {
     }
 
     const toolMissing = /mvn:\s*command not found|not recognized as an internal or external command|ENOENT.*mvn/i.test(combined);
-    const restoreFailed = /Could not resolve dependencies|Cannot access .* in offline mode|The following artifacts could not be resolved/i.test(combined);
+    const mavenRestoreError = /Could not resolve dependencies|Cannot access .* in offline mode|The following artifacts could not be resolved|Could not create local repository/i;
+    const restoreFailed = mavenRestoreError.test(combined);
     const buildFailure = /BUILD FAILURE/i.test(combined);
     const compilationFailed = /Compilation failure/i.test(combined) || /\[ERROR\] COMPILATION ERROR/i.test(combined);
 
@@ -553,7 +558,7 @@ function parseMavenOutput(stdout, stderr, exitCode) {
         status = 'COULD NOT RUN';
         machineStatus = OUTCOME_STATUS.COULD_NOT_RUN;
         failureCategory = FAILURE_CATEGORIES.RESTORE_FAILED;
-        rootError = extractFirstMatchingLine(combined, [/Could not resolve dependencies|offline mode|artifacts could not be resolved/i]) || 'Offline Maven dependencies missing from cache.';
+        rootError = extractFirstMatchingLine(combined, [mavenRestoreError]) || 'Offline Maven dependencies missing from cache.';
     } else if (compilationFailed) {
         status = 'FAIL';
         machineStatus = OUTCOME_STATUS.FAILED;
@@ -1267,7 +1272,7 @@ async function executeRealTestRunner(executable, args = [], cwd, options = {}) {
                     testsSkipped: trxRes.testsSkipped,
                     testsTotal: trxRes.testsTotal,
                     compilationFailed: false,
-                    testFailures: trxRes.testFailures,
+                    testCases: trxRes.testCases, testFailures: trxRes.testFailures,
                     provenance: trxRes.provenance
                 };
             } else if (consoleParsed.countsKnown && consoleParsed.testsTotal > 0) {
@@ -1284,7 +1289,7 @@ async function executeRealTestRunner(executable, args = [], cwd, options = {}) {
                     testsSkipped: trxRes.testsSkipped,
                     testsTotal: trxRes.testsTotal,
                     compilationFailed: false,
-                    testFailures: trxRes.testFailures,
+                    testCases: trxRes.testCases, testFailures: trxRes.testFailures,
                     provenance: trxRes.provenance
                 };
             } else {
@@ -1352,8 +1357,14 @@ async function executeRealTestRunner(executable, args = [], cwd, options = {}) {
         }
     } else if (executable === 'mvn') {
         parsed = parseMavenOutput(stdout, stderr, code);
+        parsed.testSuites = [...stdout.matchAll(/Tests run:\s*(\d+),\s*Failures:\s*(\d+),\s*Errors:\s*(\d+),\s*Skipped:\s*(\d+).*?\s(?:--|-) in ([^\r\n]+)/g)]
+            .map(([, total, failures, errors, skipped, name]) => ({ name: name.trim(), total, failures, errors, skipped }));
     } else if (executable === 'npm') {
         parsed = parseNpmOutput(stdout, stderr, code);
+        parsed.testCases = [...stdout.matchAll(/^\s*(not ok|ok) \d+ - (.+)$/gm)].map(([, result, label]) => {
+            const [testName, directive] = label.split(/\s+#\s*(?=SKIP|TODO)/i);
+            return { testName: testName.trim(), outcome: directive || (result === 'ok' ? 'Passed' : 'Failed') };
+        });
     }
 
     if (parsed.machineStatus === OUTCOME_STATUS.PASSED && code !== 0) {
@@ -1400,6 +1411,8 @@ async function executeRealTestRunner(executable, args = [], cwd, options = {}) {
         testsFailed: parsed.testsFailed,
         testsSkipped: parsed.testsSkipped || 0,
         testReportLocation: executable === 'dotnet' ? (Object.keys(gwRes.outputArtifacts || {}).find(name => name.toLowerCase().endsWith('.trx')) || null) : discoveredArtifact,
+        testSuites: parsed.testSuites || [],
+        testCases: parsed.testCases || [],
         testFailures: parsed.testFailures || [],
         provenance: parsed.provenance || null,
         retryEligible: guide.retryEligible,

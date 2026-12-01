@@ -9,9 +9,10 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const { loadVulnerabilities, updateVulnerabilityRow } = require('./csvParser');
-const { loadVulnerabilityDetails, loadAllReports } = require('./reportParser');
+const { loadVulnerabilityDetails, loadAllReports, getFindingStatus, isReportMatchForVulnerability } = require('./reportParser');
 const { RemediationEngine } = require('./remediationEngine');
 const { GitHubPublication } = require('./githubPublication');
+const { azurePublication, selectAzureCredentials } = require('./azureRepos');
 const { discoverEnvironment } = require('./sandbox/environmentDiscovery');
 const { TrustedExecutionGateway } = require('./sandbox/trustedExecutionGateway');
 const { loadAndVerifyToolchainRegistry, isTemplateDigestProfile } = require('./sandbox/toolchainProfiles');
@@ -59,6 +60,37 @@ let currentCsvPath = '';
 let hasUserInitiatedScan = false;
 let currentScanTarget = '';
 let activeRepoContext = null;
+let workspaceState;
+const SCAN_TARGET_KEY = 'gcac.scanTarget';
+
+async function persistScanTarget(target) {
+    try {
+        await workspaceState?.update?.(SCAN_TARGET_KEY, target || undefined);
+    } catch {
+        vscode.window.showWarningMessage('GCAC could not save the scan target for the next reload.');
+    }
+}
+
+function restoreScanTarget() {
+    const saved = workspaceState?.get?.(SCAN_TARGET_KEY);
+    if (typeof saved !== 'string' || !path.isAbsolute(saved)) return;
+    try {
+        const target = canonicalizePath(saved);
+        if (target !== saved || !fs.existsSync(target) || isSensitiveSystemOrCredentialRoot(target)) return;
+        const inWorkspace = assertPathWithinWorkspace(target, currentWorkspaceRoot);
+        if (!inWorkspace && !vscode.workspace.isTrusted) return;
+        const stats = fs.statSync(target);
+        if (!stats.isDirectory() && !stats.isFile()) return;
+        const inspected = inspectRepositoryTarget(target, currentWorkspaceRoot, registry);
+        const root = stats.isDirectory() ? target : inspected.canonicalRepositoryPath || path.dirname(target);
+        if (isSensitiveSystemOrCredentialRoot(root)) return;
+        if (!inWorkspace) explicitExternalRoots.add(root);
+        activeRepoContext = inspected;
+        currentScanTarget = inWorkspace ? (path.relative(currentWorkspaceRoot, target).replace(/\\/g, '/') || '.') : target;
+    } catch { /* A saved target may have been removed or become inaccessible. */ }
+}
+let aiFindingReview;
+let trivyInstallation;
 let repositorySetupRunning = false;
 const liveProviderProgress = new Map();
 const explicitExternalRoots = new Set();
@@ -96,6 +128,8 @@ const ALLOWED_IPC_COMMANDS = new Set([
     'runProvider',
     'loadReports',
     'loadReportContent',
+    'openReportMarkdown',
+    'openVerifiedWorktreeFile',
     'viewDiff',
     'getScanners',
     'getScanStatus',
@@ -106,6 +140,8 @@ const ALLOWED_IPC_COMMANDS = new Set([
     'reScanFinding',
     'getCodeqlStatus',
     'installCodeql',
+    'installTrivy',
+    'getTrivyStatus',
     'getSandboxStatus',
     'recoverSandboxInstances'
 ]);
@@ -183,8 +219,11 @@ function resolveAuthorizedTarget(candidateTarget) {
     return null;
 }
 
-function githubPublicationService() {
-    return new GitHubPublication({ getToken: async () => {
+function repositoryPublicationService() {
+    return new GitHubPublication({ azure: {
+        ...azurePublication,
+        getToken: organization => selectAzureCredentials(vscode, organization, 'Read & write')
+    }, getToken: async () => {
         const session = await vscode.authentication?.getSession('github', ['repo'], { createIfNone: true });
         if (!session?.accessToken) throw new Error('GitHub sign-in is required to publish the reviewed pull request.');
         return session.accessToken;
@@ -195,7 +234,8 @@ async function requestPublicationConsent(vulnerabilityId, mode) {
     const plan = state?.publicationPlan;
     if (state?.formalClosure === 'RESOLVED_CLOSED') return {};
     const canPublish = plan?.status === 'READY';
-    if (mode === 'publish' && !canPublish) throw new Error(plan?.reason || 'GitHub publication is not configured.');
+    if (mode !== 'local' && canPublish) await vscode.commands.executeCommand('gcac.viewDiff', vulnerabilityId);
+    if (mode === 'publish' && !canPublish) throw new Error(plan?.reason || 'Pull request publication is not configured.');
     const local = 'Keep changes local';
     const publish = 'Publish and open draft PR';
     const actions = mode === 'local' || !canPublish ? [local] : mode === 'publish' ? [publish] : [local, publish];
@@ -203,18 +243,23 @@ async function requestPublicationConsent(vulnerabilityId, mode) {
         `Final sign-off for ${vulnerabilityId}`,
         { modal: true, detail: [
             actions.includes(local) ? 'Keep the verified patch in the local isolated worktree and finalize evidence.' : '',
-            actions.includes(publish) ? `Push ${plan.branch} to ${plan.owner}/${plan.repository} and open a draft PR targeting ${plan.baseBranch}.` : '',
-            !canPublish ? (plan?.reason || 'GitHub publication is unavailable for this run.') : '',
+            actions.includes(publish) ? `Push ${plan.branch} to ${plan.remote} and open a draft PR targeting ${plan.baseBranch}.` : '',
+            !canPublish ? (plan?.reason || 'Pull request publication is unavailable for this run.') : '',
             `Diff SHA-256: ${state?.proposedDiffSha256 || 'unavailable'}`
         ].filter(Boolean).join('\n\n') }, ...actions);
     if (!actions.includes(answer)) throw new Error('Final sign-off cancelled.');
-    return { publishPullRequest: answer === publish, closeLocally: answer === local,
+    let publicationTitle;
+    if (answer === publish) {
+        publicationTitle = (await vscode.window.showInputBox({ title: 'Review the commit and draft PR title', value: 'Remediate ' + vulnerabilityId,
+            validateInput: text => text.trim() && text.length <= 200 && !/[\r\n\0]/.test(text) ? undefined : 'Enter a single-line title of up to 200 characters.' }))?.trim();
+        if (!publicationTitle) throw Error('Pull request publication cancelled.');
+    }
+    return { publicationTitle, publishPullRequest: answer === publish, closeLocally: answer === local,
         approvedRunId: state?.runId, approvedDiffSha256: state?.proposedDiffSha256 };
 }
 
 async function requestLocalDiffConsent(vulnerabilityId) {
     const state = engine.loadRunState(vulnerabilityId);
-    if (!engine?.isLocalDevelopment && (!state?.provider || state.provider.id === 'copilot')) return { approvedRunId: state?.runId, approvedDiffSha256: state?.proposedDiffSha256 };
     if (!state?.proposedDiffSha256 || !state.patchDiff) throw new Error('No real proposed diff is available for local consent.');
     await vscode.commands.executeCommand('gcac.viewDiff', vulnerabilityId);
     const answer = await vscode.window.showInformationMessage(
@@ -260,6 +305,8 @@ function buildConfigPayload(extra = {}) {
         executionMode: engine?.executionMode || 'ENTERPRISE',
         activeRepo: currentScanTarget || currentWorkspaceRoot,
         activeRepoPath: activeTargetAbs,
+        scanTarget: currentScanTarget,
+        scanTargetIsFolder: Boolean(currentScanTarget && activeRepoContext?.isDirectory),
         activeRepoContext,
         activeCsv: currentCsvPath || '',
         workspaceFolders: wsFolders,
@@ -324,12 +371,25 @@ function getSandboxUiSnapshot(workspaceRoot, gateway = null) {
  * @returns {object[]}
  */
 function getCombinedFindings(csvPath, store, options = {}) {
+    const workspaceRoot = options.workspaceRoot || currentWorkspaceRoot;
+    const reportsDir = workspaceRoot && path.join(workspaceRoot, 'output');
+    const sharedReports = reportsDir && fs.existsSync(reportsDir) ? fs.readdirSync(reportsDir).filter(file => file.endsWith('.md')) : [];
     const canonicalRows = rows => rows.map(row => {
-        const state = engine?.loadRunState ? engine.loadRunState(row.Vulnerability_ID) : null;
-        return { ...row, GCAC_Approval_Eligible: isStage4ConsentEligible(state),
-            GCAC_Diff_SHA256: state?.proposedDiffSha256 || null, GCAC_Run_ID: state?.runId || null, GCAC_Execution_Mode: state?.executionMode || engine?.executionMode || 'ENTERPRISE',
+        if (!/^[\w-]+$/.test(row.Vulnerability_ID || '')) return row;
+        const state = engine?.loadRunState?.(row.Vulnerability_ID) || null;
+        const hasArtifacts = workspaceRoot && (['remediation-output', 'evidence'].some(dir =>
+            fs.existsSync(path.join(workspaceRoot, dir, row.Vulnerability_ID))) ||
+            sharedReports.some(file => isReportMatchForVulnerability(file, row.Vulnerability_ID)));
+        const details = hasArtifacts && (!state || state.formalClosure === 'RESOLVED_CLOSED')
+            ? loadVulnerabilityDetails(workspaceRoot, row.Vulnerability_ID)
+            : null;
+        const presentation = liveProviderProgress.has(row.Vulnerability_ID)
+            ? 'In Progress'
+            : getFindingStatus(row, state ? { ...details, runState: state } : details);
+        return { ...row, GCAC_Approval_Eligible: isStage4ConsentEligible(state), GCAC_Final_Approval_Eligible: state?.approvalDecision === 'PENDING_STAGE8',
+            GCAC_Target_File: state?.targetRelPath || null, GCAC_Diff_SHA256: state?.proposedDiffSha256 || null, GCAC_Run_ID: state?.runId || null, GCAC_Execution_Mode: state?.executionMode || engine?.executionMode || 'ENTERPRISE',
             GCAC_Local_Outcome: state?.localOutcome || null,
-            ...(state?.localOutcome ? { Remediation_Status: state.localOutcome } : {}) };
+            Remediation_Status: presentation };
     });
     const csvList = (csvPath && fs.existsSync(csvPath)) ? loadVulnerabilities(csvPath) : [];
     for (const r of csvList) {
@@ -479,6 +539,8 @@ function broadcast(message) {
  * @param {vscode.ExtensionContext} context
  */
 function activate(context) {
+    workspaceState = context.workspaceState;
+    aiFindingReview = new (require('./aiFindingReview').AiFindingReview)(vscode, context.workspaceState, resolveAuthorizedTarget);
     providerHost = new (require('./providers/host').ProviderHost)(vscode, context);
     extensionRootPath = context?.extensionUri?.fsPath || path.resolve(__dirname, '..');
     currentWorkspaceRoot = vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0
@@ -496,12 +558,14 @@ function activate(context) {
         workspaceRoot: currentWorkspaceRoot,
         extensionRoot: extensionRootPath
     });
+    restoreScanTarget();
 
     const authRoots = buildAuthorizedRoots();
 
     // Initialize local findings store and modular scanning subsystem
     findingsStore = new FindingsStore(currentWorkspaceRoot);
     scanController = new ScanController(currentWorkspaceRoot, {
+        trivyDirectory: context.globalStorageUri && path.join(context.globalStorageUri.fsPath, 'trivy'),
         extensionRoot: extensionRootPath,
         findingsStore,
         registry,
@@ -513,7 +577,8 @@ function activate(context) {
     engine = new RemediationEngine(currentWorkspaceRoot, currentCsvPath, {
         extensionRoot: extensionRootPath,
         providerHost,
-        publicationService: githubPublicationService(),
+        aiFindingReview,
+        publicationService: repositoryPublicationService(),
         findingsStore,
         reScanVerifier,
         registry,
@@ -533,6 +598,7 @@ function activate(context) {
     if (vscode.workspace && typeof vscode.workspace.onDidGrantWorkspaceTrust === 'function') {
         vscode.workspace.onDidGrantWorkspaceTrust(() => {
             if (scanController) scanController.setWorkspaceTrust(true);
+            if (!currentScanTarget) restoreScanTarget();
             syncAuthorizedRoots();
             broadcast(buildConfigPayload({}));
         }, null, context.subscriptions);
@@ -560,6 +626,10 @@ function activate(context) {
         }
         const file = assertPathWithinWorkspace(state.isolatedTargetFile || state.sourceFilePath, state.isolatedWorkspace?.worktreeDir);
         if (!file || !fs.existsSync(file)) { vscode.window.showErrorMessage('The isolated remediated source is unavailable.'); return; }
+        if (!state.expectedPostApplySha256 || require('crypto').createHash('sha256').update(fs.readFileSync(file)).digest('hex') !== state.expectedPostApplySha256) {
+            vscode.window.showWarningMessage('Worktree contents differ from the verified remediation.'); return;
+        }
+        vscode.window.showInformationMessage('Verified worktree file for run ' + state.runId + '. SHA-256 ' + state.expectedPostApplySha256);
         const document = await vscode.workspace.openTextDocument(file);
         await vscode.window.showTextDocument(document, { preview: false });
     }));
@@ -590,13 +660,29 @@ function activate(context) {
             await vscode.commands.executeCommand('workbench.action.chat.open', { query: `@vulnerability-orchestrator /remediate-vulnerability ${id}`, isPartialQuery: false });
         } catch (error) { vscode.window.showErrorMessage(error.message); }
     }));
+    context.subscriptions.push(vscode.commands.registerCommand('gcac.showRun', showCopilotRun));
+    context.subscriptions.push(vscode.commands.registerCommand('gcac.viewRunTests', async (id, runId) => {
+        if (!VULN_ID_REGEX.test(id || '')) return;
+        const state = engine.loadRunState(id);
+        if (!state || state.runId !== runId) return vscode.window.showInformationMessage('Refresh the run to view current test results.');
+        const evidence = {};
+        for (const [phase, result] of [['baseline', state.baselineValidation], ['postFix', state.postFixValidation]]) {
+            if (!result) continue;
+            const { command, repositoryTested, status, summary, rootError, durationMs, exitCode, testsTotal,
+                testsPassed, testsFailed, testsSkipped, testCases, testSuites, testFailures, testReportLocation, stdout, stderr } = result;
+            evidence[phase] = { command, repositoryTested, status, summary, rootError, durationMs, exitCode, testsTotal,
+                testsPassed, testsFailed, testsSkipped, testCases, testSuites, testFailures, testReportLocation, stdout, stderr };
+        }
+        const document = await vscode.workspace.openTextDocument({ language: 'json', content: JSON.stringify({ finding: id, runId, ...evidence }, null, 2) });
+        await vscode.window.showTextDocument(document);
+    }));
     context.subscriptions.push(vscode.commands.registerCommand('gcac.approveFinalGate', async (proposal) => {
         const state = proposal?.vulnerabilityId && engine?.loadRunState(proposal.vulnerabilityId);
         if (!state || state.runId !== proposal.runId || state.proposedDiffSha256 !== proposal.proposedDiffSha256 || state.approvalDecision !== 'PENDING_STAGE8') {
             vscode.window.showErrorMessage('GCAC: Final sign-off requires the current validated proposal awaiting Stage 8.');
             return;
         }
-        await vscode.commands.executeCommand('workbench.action.chat.open', { query: `@vulnerability-orchestrator /final-approve ${proposal.vulnerabilityId} run "${state.runId}" diff "${state.proposedDiffSha256}"`, isPartialQuery: false });
+        await vscode.commands.executeCommand('workbench.action.chat.open', { query: `@vulnerability-orchestrator /final-approve ${proposal.vulnerabilityId} run "${state.runId}" diff "${state.proposedDiffSha256}"${proposal.publicationMode === 'publish' ? ' publish' : ''}`, isPartialQuery: false });
     }));
     context.subscriptions.push(vscode.commands.registerCommand('gcac.approveRemediation', async (proposal) => {
         const state = proposal?.vulnerabilityId && engine?.loadRunState(proposal.vulnerabilityId);
@@ -651,7 +737,7 @@ function activate(context) {
                 currentPanel.webview.html = getWebviewHtml(currentPanel.webview, context.extensionUri);
 
                 currentPanel.webview.onDidReceiveMessage(message => {
-                    handleWebviewMessage(message, currentPanel.webview);
+                    return handleWebviewMessage(message, currentPanel.webview);
                 }, undefined, context.subscriptions);
 
                 currentPanel.onDidDispose(() => {
@@ -668,7 +754,7 @@ function activate(context) {
             const repoFilter = (hasUserInitiatedScan && activeRepoContext?.canonicalRepositoryPath)
                 ? { repositoryRoot: activeRepoContext.canonicalRepositoryPath, includeHistorical: false }
                 : { includeHistorical: false };
-            const data = (hasUserInitiatedScan || (currentCsvPath && fs.existsSync(currentCsvPath)))
+            const data = (findingsStore || (currentCsvPath && fs.existsSync(currentCsvPath)))
                 ? getCombinedFindings(currentCsvPath, findingsStore, repoFilter)
                 : [];
             const preloaded = getPreloadedDetails(currentWorkspaceRoot, data);
@@ -736,6 +822,7 @@ function activate(context) {
                         currentScanTarget = assertPathWithinWorkspace(safeTarget, currentWorkspaceRoot)
                             ? (path.relative(currentWorkspaceRoot, safeTarget).replace(/\\/g, '/') || '.')
                             : canonicalizePath(safeTarget);
+                        await persistScanTarget(canonicalizePath(safeTarget));
                         syncAuthorizedRoots();
 
                         if (summary.status === 'No Scannable Inputs' || summary.status === 'Unsupported Repository') {
@@ -790,7 +877,7 @@ function activate(context) {
         const repoFilter = (hasUserInitiatedScan && activeRepoContext?.canonicalRepositoryPath)
             ? { repositoryRoot: activeRepoContext.canonicalRepositoryPath, includeHistorical: false }
             : { includeHistorical: false };
-        const data = (hasUserInitiatedScan || (currentCsvPath && fs.existsSync(currentCsvPath)))
+        const data = (findingsStore || (currentCsvPath && fs.existsSync(currentCsvPath)))
             ? getCombinedFindings(currentCsvPath, findingsStore, repoFilter)
             : [];
         const preloaded = getPreloadedDetails(currentWorkspaceRoot, data);
@@ -831,8 +918,22 @@ function activate(context) {
                 const prompt = request.prompt.trim();
                 const command = request.command;
 
+                if (command === 'status') {
+                    if (!VULN_ID_REGEX.test(prompt)) { response.markdown('Supply a finding ID.'); return; }
+                    const state = engine.loadRunState(prompt);
+                    if (!state) { response.markdown('No saved run for this finding.'); return; }
+                    const lines = [prompt, 'Run ' + state.runId, state.status, state.approvalDecision, state.terminalBanner,
+                        state.baselineValidation && 'Baseline: ' + (state.baselineValidation.summary || state.baselineValidation.status),
+                        state.postFixValidation && 'Post-fix: ' + (state.postFixValidation.summary || state.postFixValidation.status)];
+                    response.markdown(lines.filter(Boolean).map(line => '    ' + String(line).replace(/[\r\n]/g, ' ')).join('\n'));
+                    response.button?.({ command: 'gcac.showRun', title: 'Refresh run status', arguments: [prompt] });
+                    if (state.baselineValidation || state.postFixValidation) response.button?.({ command: 'gcac.viewRunTests', title: 'View test results', arguments: [prompt, state.runId] });
+                    return;
+                }
                 const match = prompt.match(/(?:GCAS-E2E-\d+|VUL-POC-\d+|SCAN-[A-Za-z0-9_-]+)/i) || prompt.split(/\s+/).find(w => w.includes('-'));
-                const vulnId = match ? (Array.isArray(match) ? match[0] : match) : null;
+                const firstWord = prompt.split(/\s+/, 1)[0];
+                const vulnId = ['approve', 'final-approve'].includes(command) && VULN_ID_REGEX.test(firstWord)
+                    ? firstWord : match ? (Array.isArray(match) ? match[0] : match) : null;
 
                 if (!vulnId) {
                     response.markdown(formatHelpMarkdown());
@@ -899,11 +1000,17 @@ function activate(context) {
                     };
 
                     const localConsent = isHumanApproved && !isFinalApproved ? await requestLocalDiffConsent(vulnId) : {};
-                    const publicationConsent = isFinalApproved ? await requestPublicationConsent(vulnId) : {};
+                    const publicationConsent = isFinalApproved ? await requestPublicationConsent(vulnId, /\spublish$/.test(prompt) ? 'publish' : 'local') : {};
+                    const configuredProvider = providerHost.selection();
                     const result = await engine.executePipeline(vulnId, {
                         ...localConsent,
                         ...reviewedProposal,
                         ...publicationConsent,
+                        provider: {
+                            id: 'copilot',
+                            model: (configuredProvider.id === 'copilot' ? configuredProvider.model : undefined) ||
+                                (request.model?.vendor === 'copilot' ? request.model.id : undefined)
+                        },
                         cancellationToken: token,
                         isHumanApproved,
                         isFinalApproved,
@@ -919,7 +1026,11 @@ function activate(context) {
                         }
                     });
                     syncWebviewAfterRun();
+                    response.button?.({ command: 'gcac.showRun', title: 'View run', arguments: [vulnId] });
                     const sourceState = engine.loadRunState(vulnId);
+                    if (sourceState?.baselineValidation || sourceState?.postFixValidation) response.button?.({
+                        command: 'gcac.viewRunTests', title: 'View test results', arguments: [vulnId, sourceState.runId]
+                    });
                     if (sourceState?.patchAppliedAtStage5 && typeof response.button === 'function') {
                         response.button({ command: 'gcac.openRemediatedSource', title: 'Open actual remediated source',
                             arguments: [{ vulnerabilityId: vulnId, runId: sourceState.runId }] });
@@ -944,6 +1055,8 @@ function activate(context) {
                     }
                 } catch (err) {
                     try {
+                        const repositoryRoot = activeRepoContext?.canonicalRepositoryPath;
+                        broadcast({ type: 'DATA_UPDATED', vulnerabilities: getCombinedFindings(currentCsvPath, findingsStore, { repositoryRoot }) });
                         const refreshed = loadVulnerabilityDetails(currentWorkspaceRoot, vulnId);
                         if (refreshed && engine) refreshed.retryEligibility = engine.evaluateRetryEligibility(refreshed.runState || vulnId, {
                             workspaceTrusted: vscode.workspace.isTrusted
@@ -1119,9 +1232,19 @@ function buildCopilotRemediationPrompt(finding, csvPath = '', options = {}) {
     };
 }
 
-/**
- * Handles Webview IPC messages with validation and workspace confinement
- */
+async function showCopilotRun(vulnerabilityId) {
+    if (!vscode.chat || !VULN_ID_REGEX.test(vulnerabilityId || '')) return;
+    const state = engine?.loadRunState(vulnerabilityId);
+    if (!state || (state.provider?.id || providerHost?.selection()?.id || 'copilot') !== 'copilot') return;
+    try {
+        await vscode.commands.executeCommand('workbench.action.chat.open', {
+            query: '@vulnerability-orchestrator /status ' + vulnerabilityId, isPartialQuery: false
+        });
+    } catch {
+        vscode.window.showWarningMessage('Run saved. Open Copilot Chat and use @vulnerability-orchestrator /status ' + vulnerabilityId + ' to view it.');
+    }
+}
+
 async function handleWebviewMessage(message, webview) {
     // 1. Message structure validation
     const validation = validateWebviewMessage(message);
@@ -1139,7 +1262,8 @@ async function handleWebviewMessage(message, webview) {
         engine = new RemediationEngine(currentWorkspaceRoot, currentCsvPath, {
             extensionRoot: extensionRootPath,
             providerHost,
-            publicationService: githubPublicationService(),
+            aiFindingReview,
+        publicationService: repositoryPublicationService(),
             findingsStore,
             reScanVerifier,
             registry,
@@ -1193,7 +1317,7 @@ async function handleWebviewMessage(message, webview) {
                 if (safeCsv) {
                     currentCsvPath = safeCsv.canonicalPath;
                     engine.updatePaths(currentWorkspaceRoot, currentCsvPath);
-                    const list = loadVulnerabilities(currentCsvPath);
+                    const list = getCombinedFindings(currentCsvPath, findingsStore, { repositoryRoot: activeRepoContext?.canonicalRepositoryPath });
                     const availableCsvs = await getAvailableCsvFiles(currentWorkspaceRoot);
                     broadcast(buildConfigPayload({ availableCsvs }));
                     broadcast({ type: 'DATA_UPDATED', vulnerabilities: list });
@@ -1206,7 +1330,26 @@ async function handleWebviewMessage(message, webview) {
         }
 
         case 'selectRepo': {
-            const uris = await vscode.window.showOpenDialog({
+            const source = await vscode.window.showQuickPick(['Local folder', 'Clone from GitHub', 'Clone from Azure Repos'], { title: 'Choose repository source' });
+            if (!source) return;
+            let uris;
+            if (source !== 'Local folder') {
+                if (!vscode.workspace.isTrusted) {
+                    vscode.window.showErrorMessage('Grant Workspace Trust before cloning an external repository.');
+                    return;
+                }
+                try {
+                    const clone = source === 'Clone from Azure Repos'
+                        ? require('./azureRepositoryPicker').cloneAzureRepository
+                        : require('./githubRepositoryPicker').cloneGitHubRepository;
+                    const folder = await clone(vscode);
+                    if (!folder) return;
+                    uris = [vscode.Uri.file(folder)];
+                } catch (error) {
+                    vscode.window.showErrorMessage(error.message);
+                    return;
+                }
+            } else uris = await vscode.window.showOpenDialog({
                 canSelectFiles: false,
                 canSelectFolders: true,
                 canSelectMany: false,
@@ -1235,6 +1378,7 @@ async function handleWebviewMessage(message, webview) {
                 currentScanTarget = assertPathWithinWorkspace(canonSelected, currentWorkspaceRoot)
                     ? (path.relative(currentWorkspaceRoot, canonSelected).replace(/\\/g, '/') || '.')
                     : canonSelected;
+                await persistScanTarget(canonSelected);
                 syncAuthorizedRoots();
 
                 const availableCsvs = await getAvailableCsvFiles(currentWorkspaceRoot);
@@ -1283,6 +1427,7 @@ async function handleWebviewMessage(message, webview) {
                 currentScanTarget = inWs
                     ? path.relative(currentWorkspaceRoot, selectedFile).replace(/\\/g, '/')
                     : selectedFile;
+                await persistScanTarget(selectedFile);
                 syncAuthorizedRoots();
 
                 broadcast({
@@ -1309,13 +1454,14 @@ async function handleWebviewMessage(message, webview) {
                     const rel = assertPathWithinWorkspace(safeTarget, currentWorkspaceRoot)
                         ? (path.relative(currentWorkspaceRoot, safeTarget).replace(/\\/g, '/') || '.')
                         : canonicalizePath(safeTarget);
-                    currentScanTarget = rel;
+                    currentScanTarget = rawReq ? rel : '';
                     activeRepoContext = inspectRepositoryTarget(safeTarget, currentWorkspaceRoot, registry);
+                    await persistScanTarget(rawReq ? safeTarget : null);
                     syncAuthorizedRoots();
                     const availableCsvs = await getAvailableCsvFiles(currentWorkspaceRoot);
                     broadcast({
                         type: 'TARGET_SELECTED',
-                        targetPath: rel,
+                        targetPath: currentScanTarget,
                         canonicalPath: safeTarget,
                         isFolder: fs.existsSync(safeTarget) && fs.statSync(safeTarget).isDirectory(),
                         displayName: path.basename(safeTarget) || 'Workspace',
@@ -1336,8 +1482,6 @@ async function handleWebviewMessage(message, webview) {
         case 'clearScanResults': {
             hasUserInitiatedScan = false;
             currentCsvPath = '';
-            currentScanTarget = '';
-            activeRepoContext = null;
             if (findingsStore) {
                 findingsStore.clearFindings();
             }
@@ -1356,7 +1500,7 @@ async function handleWebviewMessage(message, webview) {
             if (safeMatch && fs.existsSync(safeMatch.canonicalPath)) {
                 currentCsvPath = safeMatch.canonicalPath;
                 engine.updatePaths(currentWorkspaceRoot, currentCsvPath);
-                const list = loadVulnerabilities(currentCsvPath);
+                const list = getCombinedFindings(currentCsvPath, findingsStore, { repositoryRoot: activeRepoContext?.canonicalRepositoryPath });
                 const availableCsvs = await getAvailableCsvFiles(currentWorkspaceRoot);
                 broadcast(buildConfigPayload({ availableCsvs }));
                 broadcast({ type: 'DATA_UPDATED', vulnerabilities: list });
@@ -1377,7 +1521,7 @@ async function handleWebviewMessage(message, webview) {
             const repoFilter = (hasUserInitiatedScan && activeRepoContext?.canonicalRepositoryPath)
                 ? { repositoryRoot: activeRepoContext.canonicalRepositoryPath, includeHistorical: false }
                 : { includeHistorical: false };
-            const list = (hasUserInitiatedScan || (currentCsvPath && fs.existsSync(currentCsvPath)))
+            const list = (findingsStore || (currentCsvPath && fs.existsSync(currentCsvPath)))
                 ? getCombinedFindings(currentCsvPath, findingsStore, repoFilter)
                 : [];
             const preloaded = getPreloadedDetails(currentWorkspaceRoot, list);
@@ -1460,7 +1604,8 @@ async function handleWebviewMessage(message, webview) {
                     if (liveState.findingState) details.findingState = liveState.findingState;
                     if (liveState.terminalBanner) details.terminalBanner = liveState.terminalBanner;
                     if (liveState.handoff) details.handoff = liveState.handoff;
-                    if (liveState.evidenceChecklist) details.evidenceChecklist = liveState.evidenceChecklist;
+                    if (liveState.evidenceChecklist?.confidenceScore !== undefined &&
+                        details.integrityVerification?.status !== 'TAMPERING_DETECTED') details.evidenceChecklist = liveState.evidenceChecklist;
                 }
                 if (details && !details.evidenceChecklist) {
                     details.evidenceChecklist = buildEvidenceChecklist({
@@ -1495,6 +1640,7 @@ async function handleWebviewMessage(message, webview) {
                     workflowLifecycle: 'IN_PROGRESS'
                 });
             }
+            if (details) details.presentationStatus = getFindingStatus(finding, details);
             webview.postMessage({ type: 'DETAILS_LOADED', details });
             break;
         }
@@ -1503,6 +1649,7 @@ async function handleWebviewMessage(message, webview) {
             if (!message.vulnerabilityId) return;
             const runMgr = new RunStateManager(currentWorkspaceRoot);
             const existing = runMgr.loadState(message.vulnerabilityId);
+            await showCopilotRun(message.vulnerabilityId);
             if (existing && existing.handoff && existing.workflowLifecycle === 'HANDED_OFF_TO_COPILOT') {
                 existing.handoff.lastSyncedAt = new Date().toISOString();
                 runMgr.saveState(message.vulnerabilityId, existing);
@@ -1627,19 +1774,21 @@ async function handleWebviewMessage(message, webview) {
                 }
                 const scanResult = await scanController.startScan({
                     scannerIds: message.scannerIds,
-                    selectCandidateContext: async root => {
+                    approveRepositoryScan: async (root, fileCount) => {
                         const selected = providerHost.selection('scanner');
-                        if (selected.id === 'none') throw Error('Choose a scanner AI provider in Settings for candidate review.');
-                        const items = vscode.window.visibleTextEditors.filter(editor => !editor.selection.isEmpty &&
-                            editor.document.uri.scheme === 'file' && !editor.document.isDirty &&
-                            assertPathWithinWorkspace(editor.document.uri.fsPath,root)).map(editor => ({
-                                label: path.relative(root,editor.document.uri.fsPath),
-                                description: 'Lines ' + (editor.selection.start.line+1) + '–' + (editor.selection.end.line+1),
-                                file:editor.document.uri.fsPath,start:editor.selection.start.line+1,end:editor.selection.end.line+1
-                            }));
-                        if (!items.length) throw Error('Select up to 60 lines in a saved source editor and use the Remediation sidebar.');
-                        const item = await vscode.window.showQuickPick(items,{title:'Approve selected lines for ' + selected.id + ' · ' + selected.model});
-                        if (item) return {...item,provider:selected.id,model:selected.model,client:providerHost.client(selected,root)};
+                        if (selected.id === 'none') throw Error('Choose a scanner AI provider in Settings.');
+                        if (selected.id !== 'ollama') {
+                            const base = require('./providers/endpoints').endpointFor(selected.id, selected.endpoint);
+                            if (!await providerHost.approveEndpoint(root, selected.id, base)) {
+                                throw Error(selected.id + ' was not approved for the selected scan repository.');
+                            }
+                        }
+                        const approval = await vscode.window.showWarningMessage(
+                            'Scan repository source with ' + selected.model + '?',
+                            { modal: true, detail: String(fileCount) + ' eligible source and manifest files will be submitted in chunks to ' + (selected.endpoint || selected.id) + '.' }, 'Run AI Scan');
+                        if (approval === 'Run AI Scan') return { ...selected, provider: selected.id,
+                            timeoutMs: vscode.workspace.getConfiguration('gcac').get('aiScan.ollamaTimeoutSeconds', 300) * 1000,
+                            client: providerHost.client(selected, root, { approvedRepositoryScan: true }) };
                     },
                     approvePackages: async packages => (await vscode.window.showWarningMessage(
                         'Query api.osv.dev with these public npm package versions?', {modal:true,detail:packages.join('\n')}, 'Query OSV')) === 'Query OSV',
@@ -1657,6 +1806,7 @@ async function handleWebviewMessage(message, webview) {
                 currentScanTarget = assertPathWithinWorkspace(targetPath, currentWorkspaceRoot)
                     ? (path.relative(currentWorkspaceRoot, targetPath).replace(/\\/g, '/') || '.')
                     : canonicalizePath(targetPath);
+                await persistScanTarget(canonicalizePath(targetPath));
                 syncAuthorizedRoots();
 
                 const availableCsvs = await getAvailableCsvFiles(currentWorkspaceRoot);
@@ -1768,6 +1918,25 @@ async function handleWebviewMessage(message, webview) {
             break;
         }
 
+        case 'getTrivyStatus':
+        case 'installTrivy': {
+            const scanner = scanController?.scanners.get('trivy');
+            if (!scanner) break;
+            try {
+                let status = await scanner.isAvailable();
+                if (message.command === 'installTrivy' && !status.available) {
+                    if (!vscode.workspace.isTrusted) throw Error('Grant Workspace Trust before installing Trivy.');
+                    trivyInstallation ||= vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'Downloading and verifying Trivy' },
+                        () => require('./scanning/installTrivy').installTrivy(scanner.installDirectory)).finally(() => { trivyInstallation = null; });
+                    await trivyInstallation;
+                    status = await scanner.isAvailable();
+                }
+                webview.postMessage({ type: 'TRIVY_STATUS', available: status.available, enable: message.command === 'installTrivy' && status.available });
+            } catch (error) {
+                webview.postMessage({ type: 'TRIVY_STATUS', available: false, error: error.message });
+            }
+            break;
+        }
         case 'installCodeql': {
             if (vscode && vscode.workspace && !vscode.workspace.isTrusted) {
                 webview.postMessage({
@@ -1775,10 +1944,10 @@ async function handleWebviewMessage(message, webview) {
                     text: 'Security Warning: CodeQL setup execution is blocked in Restricted Mode.',
                     status: 'error'
                 });
+                await handleWebviewMessage({ command: 'getScanners' }, webview);
                 return;
             }
             const scriptCandidates = [
-                assertPathWithinWorkspace(path.join(currentWorkspaceRoot, 'scripts', 'setup-codeql.js'), currentWorkspaceRoot),
                 assertPathWithinWorkspace(path.join(extensionRootPath, 'scripts', 'setup-codeql.js'), extensionRootPath)
             ].filter(Boolean);
             const setupScript = scriptCandidates.find(p => fs.existsSync(p));
@@ -1788,24 +1957,19 @@ async function handleWebviewMessage(message, webview) {
                     text: 'Security Warning: setup-codeql.js not found within active workspace or extension installation.',
                     status: 'error'
                 });
+                await handleWebviewMessage({ command: 'getScanners' }, webview);
                 return;
             }
-            if (vscode && vscode.window) {
-                const terminal = vscode.window.createTerminal({ name: 'CodeQL Setup' });
-                terminal.show(true);
-                terminal.sendText(`node "${setupScript}"`);
-                webview.postMessage({
-                    type: 'ACTION_FEEDBACK',
-                    text: 'CodeQL setup started in terminal. Check the "CodeQL Setup" terminal tab for progress.',
-                    status: 'info'
-                });
-            } else {
-                webview.postMessage({
-                    type: 'ACTION_FEEDBACK',
-                    text: 'Run: node scripts/setup-codeql.js  in your terminal to install CodeQL CLI.',
-                    status: 'info'
-                });
+            try {
+                await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'Installing CodeQL' }, () =>
+                    require('util').promisify(require('child_process').execFile)(process.execPath, [setupScript], {
+                        cwd: extensionRootPath, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, timeout: 600000, windowsHide: true
+                    }));
+                webview.postMessage({ type: 'ACTION_FEEDBACK', text: 'CodeQL setup completed.', status: 'success' });
+            } catch (error) {
+                webview.postMessage({ type: 'ACTION_FEEDBACK', text: 'CodeQL setup failed: ' + error.message, status: 'error' });
             }
+            await handleWebviewMessage({ command: 'getScanners' }, webview);
             break;
         }
 
@@ -1882,7 +2046,8 @@ async function handleWebviewMessage(message, webview) {
                 }
 
                 const retryStage = message.fromStage ?? eligibility.recommendedStage;
-                const retryPublication = retryStage === 9 && liveState?.failureCategory === 'GITHUB_PUBLICATION_FAILED';
+                const retryPublication = retryStage === 9 &&
+                    ['GITHUB_PUBLICATION_FAILED', 'AZURE_PUBLICATION_FAILED'].includes(liveState?.failureCategory);
                 const publicationConsent = retryPublication ? await requestPublicationConsent(message.vulnerabilityId, 'publish') : {};
                 await engine.retryStage(message.vulnerabilityId, retryStage, {
                     ...publicationConsent,
@@ -1901,6 +2066,7 @@ async function handleWebviewMessage(message, webview) {
                 const list = getCombinedFindings(currentCsvPath, findingsStore, repoFilter);
                 broadcast({ type: 'DATA_UPDATED', vulnerabilities: list });
                 await handleWebviewMessage({ command: 'loadDetails', vulnerabilityId: message.vulnerabilityId }, webview);
+                await showCopilotRun(message.vulnerabilityId);
             } catch (err) {
                 vscode.window.showErrorMessage(`Retry error: ${err.message}`);
                 webview.postMessage({
@@ -1943,6 +2109,7 @@ async function handleWebviewMessage(message, webview) {
                 const list = getCombinedFindings(currentCsvPath, findingsStore, repoFilter);
                 broadcast({ type: 'DATA_UPDATED', vulnerabilities: list });
                 await handleWebviewMessage({ command: 'loadDetails', vulnerabilityId: message.vulnerabilityId }, webview);
+                await showCopilotRun(message.vulnerabilityId);
             } catch (err) {
                 vscode.window.showErrorMessage(`Fix revision error: ${err.message}`);
                 webview.postMessage({
@@ -2042,6 +2209,7 @@ async function handleWebviewMessage(message, webview) {
         case 'acknowledgeDevelopmentBaseline': {
             try {
                 await acknowledgeLocalBaseline(message.vulnerabilityId, event => broadcast({ type: 'REMEDIATION_PROGRESS', event }));
+                await showCopilotRun(message.vulnerabilityId);
                 await handleWebviewMessage({ command: 'loadDetails', vulnerabilityId: message.vulnerabilityId }, webview);
             } catch (err) { webview.postMessage({ type: 'ACTION_FEEDBACK', text: err.message, status: 'error' }); }
             break;
@@ -2085,6 +2253,11 @@ async function handleWebviewMessage(message, webview) {
                 }
                 if (!isStage4ConsentEligible(existingRunState) || message.runId !== existingRunState.runId || message.diff !== existingRunState.proposedDiffSha256) {
                     throw new Error('Refresh the finding and review its current pending patch before approving.');
+                }
+                if (vscode.chat && (existingRunState.provider?.id || providerHost?.selection()?.id || 'copilot') === 'copilot') {
+                    await vscode.commands.executeCommand('gcac.approveRemediation', { vulnerabilityId: message.vulnerabilityId,
+                        runId: message.runId, proposedDiffSha256: message.diff });
+                    return;
                 }
                 const localConsent = await requestLocalDiffConsent(message.vulnerabilityId);
                 vscode.window.showInformationMessage(`Stage 4 Gate authorized for ${message.vulnerabilityId}. Executing genuine testing...`);
@@ -2136,6 +2309,7 @@ async function handleWebviewMessage(message, webview) {
                     text: `Remediation rejected for ${message.vulnerabilityId}${restored ? ' (snapshot restored)' : (conflictDetected ? ' (conflict detected — file preserved)' : '')}`,
                     status: 'warning'
                 });
+                await showCopilotRun(message.vulnerabilityId);
             } catch (err) {
                 vscode.window.showErrorMessage(`Failed to reject: ${err.message}`);
             }
@@ -2150,6 +2324,15 @@ async function handleWebviewMessage(message, webview) {
 
             try {
                 syncAuthorizedRoots();
+                const state = engine.loadRunState(message.vulnerabilityId);
+                if (message.runId && (state?.runId !== message.runId || state?.proposedDiffSha256 !== message.diff)) {
+                    throw new Error('Review the latest run and diff before final sign-off.');
+                }
+                if (vscode.chat && state?.approvalDecision === 'PENDING_STAGE8' && (state.provider?.id || 'copilot') === 'copilot') {
+                    await vscode.commands.executeCommand('gcac.approveFinalGate', { vulnerabilityId: message.vulnerabilityId,
+                        runId: state.runId, proposedDiffSha256: state.proposedDiffSha256, publicationMode: message.publicationMode });
+                    return;
+                }
                 const publicationConsent = await requestPublicationConsent(message.vulnerabilityId, message.publicationMode);
                 await engine.executePipeline(message.vulnerabilityId, {
                     ...publicationConsent,
@@ -2167,6 +2350,7 @@ async function handleWebviewMessage(message, webview) {
                 const list = getCombinedFindings(currentCsvPath, findingsStore, repoFilter);
                 broadcast({ type: 'DATA_UPDATED', vulnerabilities: list });
                 await handleWebviewMessage({ command: 'loadDetails', vulnerabilityId: message.vulnerabilityId }, webview);
+                await showCopilotRun(message.vulnerabilityId);
             } catch (err) {
                 vscode.window.showErrorMessage(`Final gate error: ${err.message}`);
                 webview.postMessage({
@@ -2195,6 +2379,7 @@ async function handleWebviewMessage(message, webview) {
                     text: `Final sign-off rejected. Rework requested.${restored ? ' Snapshot restored.' : (conflictDetected ? ` Conflict detected: ${conflictReason}` : '')}`,
                     status: 'warning'
                 });
+                await showCopilotRun(message.vulnerabilityId);
             } catch (err) {
                 vscode.window.showErrorMessage(`Failed to reject final gate: ${err.message}`);
             }
@@ -2297,8 +2482,17 @@ async function handleWebviewMessage(message, webview) {
                 return;
             }
 
-            if (finding.Source_Classification === 'AI_CANDIDATE' || finding.Is_Historical === 'true') {
-                webview.postMessage({type:'ACTION_FEEDBACK',text:'Remediation requires a current, independently confirmed finding.',status:'warning'}); return;
+            if (finding.Is_Historical === 'true') {
+                webview.postMessage({ type: 'ACTION_FEEDBACK', text: 'This finding is historical. Scan the current repository again.', status: 'warning' });
+                return;
+            }
+            if (finding.Source_Classification === 'AI_CANDIDATE') {
+                try {
+                    if (!await aiFindingReview.request(findingsStore.getFindingById(finding.Vulnerability_ID))) return;
+                } catch (error) {
+                    webview.postMessage({ type: 'ACTION_FEEDBACK', text: error.message, status: 'warning' });
+                    return;
+                }
             }
             const promptRes = buildCopilotRemediationPrompt(finding, currentCsvPath, {
                 authorizedRoots: buildAuthorizedRoots(),
@@ -2346,6 +2540,9 @@ async function handleWebviewMessage(message, webview) {
                 finally {
                     if (liveProviderProgress.get(finding.Vulnerability_ID) === live) liveProviderProgress.delete(finding.Vulnerability_ID);
                 }
+                broadcast({ type: 'DATA_UPDATED', vulnerabilities: getCombinedFindings(currentCsvPath, findingsStore, {
+                    repositoryRoot: activeRepoContext?.canonicalRepositoryPath
+                }) });
                 await handleWebviewMessage({ command: 'loadDetails', vulnerabilityId: finding.Vulnerability_ID }, webview);
                 break;
             }
@@ -2398,6 +2595,12 @@ async function handleWebviewMessage(message, webview) {
             break;
         }
 
+        case 'openVerifiedWorktreeFile': {
+            const state = engine.loadRunState(message.vulnerabilityId);
+            await vscode.commands.executeCommand('gcac.openRemediatedSource', { vulnerabilityId: message.vulnerabilityId, runId: state?.runId });
+            break;
+        }
+        case 'openReportMarkdown':
         case 'loadReportContent': {
             const reportPath = message.filePath;
             const authRoots = buildAuthorizedRoots();
@@ -2405,6 +2608,11 @@ async function handleWebviewMessage(message, webview) {
             const safePath = safeMatch ? safeMatch.canonicalPath : null;
             if (safePath && fs.existsSync(safePath)) {
                 try {
+                    if (message.command === 'openReportMarkdown') {
+                        if (!/\.md$/i.test(safePath) || !loadAllReports(currentWorkspaceRoot).some(report => canonicalizePath(report.filePath) === safePath)) throw Error('Select a catalogued Markdown report.');
+                        await vscode.window.showTextDocument(vscode.Uri.file(safePath));
+                        break;
+                    }
                     const content = fs.readFileSync(safePath, 'utf-8');
                     webview.postMessage({
                         type: 'REPORT_CONTENT_LOADED',
@@ -2460,7 +2668,7 @@ class GcacWebviewViewProvider {
         webviewView.webview.html = getWebviewHtml(webviewView.webview, this.extensionUri);
 
         webviewView.webview.onDidReceiveMessage(message => {
-            handleWebviewMessage(message, webviewView.webview);
+            return handleWebviewMessage(message, webviewView.webview);
         });
     }
 }

@@ -57,6 +57,9 @@ async function run() {
         const crlf = canonicalizeProposedPatch(root, `--- a/${target}\n+++ b/${target}\n@@ -77,99 +77,99 @@\n first\n-old\n+new\n last\n`, target);
         applyExactPatch(root, crlf);
         assert.strictEqual(fs.readFileSync(path.join(root, target), 'utf8'), 'first\r\nnew\r\nlast\r\n');
+        const exactCrlf = patchFromExactEdits(root, JSON.stringify({ edits: [{ oldText: 'first\nnew', newText: 'first\nfixed' }] }), target);
+        applyExactPatch(root, exactCrlf);
+        assert.strictEqual(fs.readFileSync(path.join(root, target), 'utf8'), 'first\r\nfixed\r\nlast\r\n');
         for (const [cwe, rule, expected] of [
             ['CWE-022', 'cs/path-injection', 'PATH_TRAVERSAL'],
             ['CWE-078', 'cs/command-line-injection', 'COMMAND_INJECTION']

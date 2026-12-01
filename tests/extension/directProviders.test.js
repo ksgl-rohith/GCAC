@@ -159,8 +159,8 @@ for (const [id, input] of [
                 assert.equal(options.body.model, 'selected-model');
                 selections.push(options.body.messages[0].content);
                 const text = JSON.stringify(output);
-                return id === 'anthropic' ? { stop_reason: 'end_turn', content: [{ type: 'text', text }] } :
-                    { choices: [{ finish_reason: 'stop', message: { content: text } }] };
+                return id === 'anthropic' ? { stop_reason: 'end_turn', content: [{ type: 'text', text }], usage: { input_tokens: 13, output_tokens: 7 } } :
+                    { choices: [{ finish_reason: 'stop', message: { content: text } }], usage: { prompt_tokens: 13, completion_tokens: 7 } };
             }
         });
         const client = new DirectClient(adapter, 'selected-model');
@@ -168,7 +168,9 @@ for (const [id, input] of [
         output = proposal;
         assert.deepEqual(JSON.parse(await client.generateCompletion('Return JSON edits', { operation: 'proposal' })), proposal);
         assert.equal(selections.length, 2);
-        assert(client.requests.every(r => r.provider === id));
+        assert.deepEqual(client.requests.map(r => r.operation), ['candidate', 'proposal']);
+        assert(client.requests.every(r => r.provider === id && r.completed && r.durationMs >= 0 &&
+            r.usage.prompt_tokens === 13 && r.usage.completion_tokens === 7));
     });
 }
 test('custom and Azure approvals and credentials bind to the normalized API base', () => {

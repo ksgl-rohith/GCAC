@@ -105,9 +105,9 @@ function formatGateMarkdown(vulnId, result) {
             `- **Post-Fix Validation Outcome**: \`${result.securityValidationOutcome || (result.validation ? (result.validation.outcome || result.validation.status) : 'NOT VERIFIED')}\``,
             `- **Security Review Status**: \`${checklist?.finalReviewStatus || result.securityReview?.rating || 'NOT VERIFIED'}\``,
             result.publicationPlan?.status === 'READY'
-                ? `- **Final approval publication**: Create a draft PR in \`${result.publicationPlan.owner}/${result.publicationPlan.repository}\`, targeting \`${result.publicationPlan.baseBranch}\`. No merge is performed.`
-                : `- **GitHub publication**: ${stripDecorativeSymbols(result.publicationPlan?.reason || 'Not configured. Final approval records local evidence only; no PR will be created.')}`,
-            checklist ? `- **Evidence Completeness**: ${checklist.completionSummary} (Failed: ${checklist.failedCount}, Missing: ${checklist.missingCount})` : null
+                ? `- **Final approval publication**: Create a draft PR in \`${result.publicationPlan.remote || (result.publicationPlan.owner + "/" + result.publicationPlan.repository)}\`, targeting \`${result.publicationPlan.baseBranch}\`. No merge is performed.`
+                : `- **Pull request publication**: ${stripDecorativeSymbols(result.publicationPlan?.reason || 'Not configured. Final approval records local evidence only; no PR will be created.')}`,
+            checklist ? `- **Validation confidence**: ${checklist.confidenceScore == null ? 'Unavailable' : checklist.confidenceScore + '%'} · ${checklist.completionSummary} (Failed: ${checklist.failedCount}, Missing: ${checklist.missingCount})` : null
         ].filter(l => l !== null);
 
         if (checklist?.isSecretFinding && Array.isArray(checklist.secretRemediationActions) && checklist.secretRemediationActions.length > 0) {
@@ -223,7 +223,7 @@ ${result.failureReason || ''}
             `- **Re-Scan Status**: \`${result.reScanVerification?.status || result.reScanVerification?.machineStatus || 'NOT VERIFIED'}\``,
             `- **Final Human-Review Eligibility**: \`${checklist?.finalSignOffAllowed ? 'ELIGIBLE' : 'BLOCKED'}\``,
             `- **Failure Category**: \`${result.failureCategory || val.failureCategory || 'VALIDATION_FAILED'}\``,
-            checklist ? `- **Evidence Completeness**: ${checklist.completionSummary} (Failed: ${checklist.failedCount}, Missing: ${checklist.missingCount})` : null,
+            checklist ? `- **Validation confidence**: ${checklist.confidenceScore == null ? 'Unavailable' : checklist.confidenceScore + '%'} · ${checklist.completionSummary} (Failed: ${checklist.failedCount}, Missing: ${checklist.missingCount})` : null,
             `- **Diagnostic Reason**: ${diagSummary}`,
             `- **Next Required Action**: ${nextAction}`
         ].filter(l => l !== null);
@@ -253,12 +253,12 @@ ${result.failureReason || ''}
             `- **Actual Test Counts**: ${testCountsStr}`,
             `- **Re-Scan Status**: \`${result.reScanVerification?.status || result.reScanVerification?.machineStatus || 'RESOLVED'}\``,
             `- **Final Human-Review Eligibility**: \`${checklist?.finalSignOffAllowed ? 'ELIGIBLE' : 'BLOCKED'}\``,
-            checklist ? `- **Evidence Completeness**: ${checklist.completionSummary}` : null,
+            checklist ? `- **Validation confidence**: ${checklist.confidenceScore == null ? 'Unavailable' : checklist.confidenceScore + '%'} · ${checklist.completionSummary}` : null,
             `- **Report Artifact**: \`${stripDecorativeSymbols(result.reportPath || 'N/A')}\``,
             `- **Recorded Status**: \`${stripDecorativeSymbols(result.status || 'Completed')}\``,
             result.publicationResult?.status === 'CREATED'
-                ? `- **GitHub draft pull request**: [Review PR #${result.publicationResult.number}](${result.publicationResult.url})`
-                : `- **GitHub pull request**: Not created — ${stripDecorativeSymbols(result.publicationResult?.reason || 'No reviewed publication plan was configured.')}`,
+                ? `- **Pull request**: [Review PR #${result.publicationResult.number}](${result.publicationResult.url})`
+                : `- **Pull request**: Not created — ${stripDecorativeSymbols(result.publicationResult?.reason || 'No reviewed publication plan was configured.')}`,
             '- **Next Step**: Hand off verified local changes to Application Team CI/CD verification outside agent boundary.'
         ].filter(l => l !== null);
 

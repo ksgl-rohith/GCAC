@@ -45,9 +45,10 @@ function readMavenSeed(file) {
 
 async function seedMavenCache(runtime, image, cacheRoot, pom) {
     const repo = path.join(cacheRoot, 'm2');
-    fs.mkdirSync(repo, { recursive: true });
     const seed = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'gcac-maven-seed-'));
     try {
+        const downloads = path.join(seed, 'packages');
+        fs.mkdirSync(downloads);
         fs.writeFileSync(path.join(seed, 'pom.xml'), pom);
         fs.writeFileSync(path.join(seed, 'settings.xml'), '<settings><mirrors><mirror><id>central</id><mirrorOf>*</mirrorOf><url>https://repo.maven.apache.org/maven2</url></mirror></mirrors></settings>');
         const source = path.join(seed, 'src', 'main', 'java');
@@ -56,9 +57,11 @@ async function seedMavenCache(runtime, image, cacheRoot, pom) {
         const user = process.getuid && process.getgid ? ['--user', `${process.getuid()}:${process.getgid()}`] : [];
         await run(runtime, ['run', '--rm', '--pull=never', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--read-only',
             '--tmpfs', '/tmp:rw,nosuid,nodev', ...user, '-e', 'HOME=/tmp', '-e', 'MAVEN_CONFIG=/tmp/.m2',
-            '-v', `${seed}:/seed:rw`, '-v', `${repo}:/packages:rw`, '-w', '/seed', image,
+            '-v', `${seed}:/seed:rw`, '-v', `${downloads}:/packages:rw`, '-w', '/seed', image,
             'mvn', '-B', '-s', '/seed/settings.xml', '-Dmaven.repo.local=/packages', '-Duser.home=/tmp',
             '-DskipTests', '-ntp', 'test'], { timeout: 300000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 });
+        fs.mkdirSync(repo, { recursive: true });
+        fs.cpSync(downloads, repo, { recursive: true });
     } finally {
         fs.rmSync(seed, { recursive: true, force: true });
     }

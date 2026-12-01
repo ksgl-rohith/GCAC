@@ -593,6 +593,9 @@ async function run() {
                     let welcomeMd = '';
                     await chatHandlers['gcac.vulnerability-orchestrator']({ prompt: '', command: '' }, {}, { markdown: (m) => { welcomeMd += m; } });
                     assert(welcomeMd.includes('GCAC Vulnerability Orchestrator'), 'Chat participant welcome help missing');
+                    let status = '';
+                    await chatHandlers['gcac.vulnerability-orchestrator']({ prompt: 'GCAS-MOCK-1', command: 'status' }, {}, { markdown: m => { status += m; } });
+                    assert(status.includes('No saved run'), 'Status must read saved state without starting a run');
                     await commands['gcac.scanRepository']();
                     assert.strictEqual(launchedChatArgs, null);
                     // Simulate launchCopilot IPC message
@@ -604,6 +607,26 @@ async function run() {
                     await webviewMessageHandler({ command: 'selectCsv' });
                     await webviewMessageHandler({ command: 'launchCopilot', vulnerabilityId: 'GCAS-MOCK-1' });
                     assert(launchedChatArgs && launchedChatArgs.query.includes('@vulnerability-orchestrator'), 'launchCopilot must prefill @vulnerability-orchestrator query');
+                    const vulnerabilityId = 'GCAS-MOCK-1', runId = 'run-1';
+                    const dir = pathMod.join(mockVscode.workspace.workspaceFolders[0].uri.fsPath, 'remediation-output', vulnerabilityId);
+                    fsMod.mkdirSync(dir, { recursive: true });
+                    const patchDiff = ['diff --git a/app.cs b/app.cs','--- a/app.cs','+++ b/app.cs','@@ -1 +1 @@','-old','+new',''].join('\\n');
+                    const diff = require('crypto').createHash('sha256').update(patchDiff).digest('hex');
+                    const state = { vulnerabilityId, runId, stage: 4, status: 'AWAITING_HUMAN_APPROVAL', approvalDecision: 'PENDING_STAGE4',
+                        applicationNumber: 'APP-1', baseCommitHash: 'fixture', approvedFilePaths: ['app.cs'], proposedDiffSha256: diff, patchDiff,
+                        baselineValidation: { executed: true, countsKnown: true, testsTotal: 1, testsPassed: 1, machineStatus: 'PASSED', exitCode: 0 },
+                        pendingApprovalRequest: { runId, vulnerabilityId, applicationId: 'APP-1', baseCommitHash: 'fixture', approvedFilePaths: ['app.cs'],
+                            proposedDiffSha256: diff, decision: 'PENDING', consumedAtStage5: false, expiresAt: new Date(Date.now() + 60000).toISOString() } };
+                    fsMod.writeFileSync(pathMod.join(dir, 'run-state.json'), JSON.stringify(state));
+                    await webviewMessageHandler({ command: 'approveRemediation', vulnerabilityId, runId, diff });
+                    assert.equal(launchedChatArgs.query, '@vulnerability-orchestrator /approve GCAS-MOCK-1 run "run-1" diff "' + diff + '"');
+                    state.approvalDecision = 'PENDING_STAGE8';
+                    fsMod.writeFileSync(pathMod.join(dir, 'run-state.json'), JSON.stringify(state));
+                    await webviewMessageHandler({ command: 'approveFinalGate', vulnerabilityId, runId, diff, publicationMode: 'publish' });
+                    assert(launchedChatArgs.query.endsWith(' publish') && launchedChatArgs.query.includes('/final-approve GCAS-MOCK-1'));
+                    status = '';
+                    await chatHandlers['gcac.vulnerability-orchestrator']({ prompt: vulnerabilityId, command: 'status' }, {}, { markdown: m => { status += m; } });
+                    assert(status.includes('PENDING_STAGE8') && status.includes(runId));
                 })().catch(e => { console.error(e); process.exit(1); });
             `;
             execFileSync(process.execPath, ['-e', script], { stdio: 'pipe', shell: false });

@@ -1,12 +1,21 @@
 const assert = require('assert');
 const path = require('path');
 const { loadVulnerabilities } = require('../../extension/csvParser');
+const { summarizeTokenUsage } = require('../../extension/media/dashboard');
 
 const workspaceRoot = path.resolve(__dirname, '../..');
 const csvPath = path.join(workspaceRoot, 'vulnerability', 'vulnerabilities.csv');
 
 function run() {
     console.log('[TEST SUITE] Dashboard Metrics Calculation & Quality Accuracy Tests');
+
+    const usage = summarizeTokenUsage([
+        { usage: { prompt_tokens: 12, completion_tokens: 0 } },
+        { usageSource: 'estimated', usage: { prompt_tokens: 7, completion_tokens: 4 } },
+        { usage: { prompt_tokens: 3 } },
+        {}
+    ]);
+    assert.deepStrictEqual(usage, { reported: { input: 15, output: 0 }, estimated: { input: 7, output: 4 }, unavailable: 2 });
 
     const data = loadVulnerabilities(csvPath);
 

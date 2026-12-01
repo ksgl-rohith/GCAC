@@ -169,6 +169,13 @@ class IsolatedWorkspaceManager {
             throw new IsolatedWorkspaceBlockedError('Unable to resolve valid base commit SHA.');
         }
 
+        const sourceBranch = this._runGit(gitTopLevel, ['rev-parse', '--abbrev-ref', 'HEAD']);
+        let upstreamBranch;
+        try {
+            const upstream = this._runGit(gitTopLevel, ['rev-parse', '--abbrev-ref', '@{upstream}']);
+            if (upstream.startsWith('origin/')) upstreamBranch = upstream.slice(7);
+        } catch { /* Local branches may have no upstream. */ }
+
         let committedTarget = null;
         if (expectedFileRelPath) {
             for (const base of new Set([safeRepoAbs, gitTopLevel])) {
@@ -273,7 +280,7 @@ class IsolatedWorkspaceManager {
             originalWorkspaceRoot: this.workspaceRoot,
             originalGitRoot: gitTopLevel,
             originalRepoPath: safeRepoAbs,
-            baseCommitSha,
+            baseCommitSha, sourceBranch, upstreamBranch,
             runsRoot: this.runsRoot,
             runDir: safeRunDir,
             worktreeDir,

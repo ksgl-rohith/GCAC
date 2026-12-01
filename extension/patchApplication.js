@@ -172,13 +172,17 @@ function patchFromExactEdits(worktreeDir, response, targetRelPath) {
     const target = fs.realpathSync(path.join(root, targetRelPath));
     if (!target.startsWith(root + path.sep) || !fs.statSync(target).isFile()) throw fail('Target must be inside the isolated source.');
     const source = fs.readFileSync(target, 'utf8');
+    const eol = source.includes('\r\n') && !/(^|[^\r])\n/.test(source) ? '\r\n' : '\n';
+    const normaliseEol = text => text.replace(/\r?\n/g, eol);
     const edits = proposal.edits.map(edit => {
         if (!edit || typeof edit.oldText !== 'string' || !edit.oldText || typeof edit.newText !== 'string' ||
             Object.keys(edit).some(key => !['oldText', 'newText'].includes(key))) throw fail('Each edit requires only oldText and newText strings.');
-        const offset = source.indexOf(edit.oldText);
+        const oldText = source.includes(edit.oldText) ? edit.oldText : normaliseEol(edit.oldText);
+        const newText = normaliseEol(edit.newText);
+        const offset = source.indexOf(oldText);
         if (offset < 0) throw fail('oldText is absent. Copy the original lines exactly, including every unchanged line inside the replacement.');
-        if (source.indexOf(edit.oldText, offset + 1) !== -1) throw fail('oldText is ambiguous. Include more exact surrounding context.');
-        return { ...edit, offset };
+        if (source.indexOf(oldText, offset + 1) !== -1) throw fail('oldText is ambiguous. Include more exact surrounding context.');
+        return { oldText, newText, offset };
     }).sort((a, b) => a.offset - b.offset);
     let cursor = 0, updated = '';
     for (const edit of edits) {

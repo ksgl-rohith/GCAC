@@ -45,7 +45,9 @@ function stableHashObject(obj) {
 async function computeFileSha256(filePath, maxBytes = 2 * 1024 * 1024) {
     const stat = await fs.promises.stat(filePath);
     if (stat.size > maxBytes) {
-        return { hash: `OVERSIZED:${stat.size}`, size: stat.size, oversized: true };
+        const digest = crypto.createHash('sha256');
+        for await (const chunk of fs.createReadStream(filePath)) digest.update(chunk);
+        return { hash: digest.digest('hex'), size: stat.size, oversized: true };
     }
     const buf = await fs.promises.readFile(filePath);
     const hash = crypto.createHash('sha256').update(buf).digest('hex');
@@ -203,7 +205,13 @@ class ScanCache {
                 updatedAt: new Date().toISOString(),
                 entries: Array.from(this.entries.values())
             };
-            fs.writeFileSync(this.cacheFile, JSON.stringify(payload, null, 2), 'utf8');
+            const temporary = this.cacheFile + '.' + crypto.randomUUID() + '.tmp';
+            try {
+                fs.writeFileSync(temporary, JSON.stringify(payload), { mode: 0o600 });
+                fs.renameSync(temporary, this.cacheFile);
+            } finally {
+                fs.rmSync(temporary, { force: true });
+            }
         } catch {
             // Cache persistence failure is non-fatal
         }

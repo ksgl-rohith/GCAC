@@ -102,7 +102,7 @@ function buildSanitizedContainerEnv(extraEnv = {}) {
         DOTNET_CLI_HOME: '/sandbox-home',
         HOME: '/sandbox-home',
         NUGET_PACKAGES: '/sandbox-cache/nuget',
-        MAVEN_USER_HOME: '/sandbox-cache/m2',
+        MAVEN_CONFIG: '/sandbox-home/.m2',
         NPM_CONFIG_CACHE: '/sandbox-cache/npm',
         NPM_CONFIG_UPDATE_NOTIFIER: 'false'
     };

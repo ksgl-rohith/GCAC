@@ -143,4 +143,28 @@ function verifiedNugetUpgrade(finding, repository, workspace) {
     }
     return null;
 }
-module.exports = { auditResolvedProjects, findAuditProjects, verifiedNugetUpgrade };
+// Use literal, unconditional declarations when an isolated checkout has no restored graph.
+function findReferencedNugetOwner(repository, project, source, packageName, version) {
+    if (!packageName || !version || !project) return null;
+    const root = assertPathWithinWorkspace('.', repository);
+    if (!root) return null;
+    const packageId = packageName.toLowerCase();
+    const stripComments = manifest => manifest.replace(/<!--[\s\S]*?-->/g, '');
+    const unsupported = /<!--|<!DOCTYPE|<Import\b|\bCondition\s*=|ManagePackageVersionsCentrally/i;
+    const attribute = (tag, name) => tag.match(new RegExp(`\\s${name}\\s*=\\s*(["'])([^"']+)\\1`, 'i'))?.[2];
+    const references = manifest => [...manifest.matchAll(/<PackageReference\b[^>]*>/gi)]
+        .map(match => match[0]).filter(tag => (attribute(tag, 'Include') || attribute(tag, 'Update'))?.toLowerCase() === packageId);
+    const manifest = stripComments(source);
+    if (unsupported.test(manifest) || references(manifest).length) return null;
+    for (const [tag] of manifest.matchAll(/<ProjectReference\b[^>]*\/\s*>/gi)) {
+        const include = attribute(tag, 'Include');
+        if (!include || !/^[\w./\\ -]+\.csproj$/i.test(include)) continue;
+        const candidate = assertPathWithinWorkspace(path.resolve(path.dirname(project), include.replace(/\\/g, '/')), root);
+        if (!candidate || !fs.statSync(candidate, { throwIfNoEntry: false })?.isFile()) continue;
+        const upstream = stripComments(fs.readFileSync(candidate, 'utf8'));
+        if (!unsupported.test(upstream) && references(upstream).some(ref => attribute(ref, 'Include') &&
+            attribute(ref, 'Version') === version)) return path.relative(root, candidate).replace(/\\/g, '/');
+    }
+    return null;
+}
+module.exports = { auditResolvedProjects, findAuditProjects, verifiedNugetUpgrade, findReferencedNugetOwner };

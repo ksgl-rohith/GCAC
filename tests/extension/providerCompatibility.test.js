@@ -9,7 +9,7 @@ test('default handoff keeps participant, commands, payload and evidence boundary
     assert.equal(participant.name, 'vulnerability-orchestrator');
     assert.deepEqual(
         participant.commands.map((c) => c.name),
-        ['remediate-vulnerability', 'approve', 'final-approve']
+        ['remediate-vulnerability', 'approve', 'status', 'final-approve']
     );
     const query = '@vulnerability-orchestrator /remediate-vulnerability SCAN-DEMO';
     let args;

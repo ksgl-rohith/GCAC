@@ -12,7 +12,7 @@ const { findExecutableOnPath } = require('../../sandbox/environmentDiscovery');
 
 const _codeqlVersionCache = new Map();
 
-const excludedDirectories = new Set(['.git', '.gcac', 'node_modules', 'bin', 'obj', 'output', 'remediation-output', 'workspaces', 'evidence']);
+const excludedDirectories = new Set(['.git', '.gcac', 'node_modules', 'bin', 'obj', 'target', 'build', '__pycache__', 'output', 'remediation-output', 'workspaces', 'evidence']);
 function skipDirectory(dir) {
     return excludedDirectories.has(path.basename(dir)) || isSeparateRepositoryDirectory(dir);
 }
@@ -38,6 +38,7 @@ class CodeQLScanner extends ScannerAdapter {
             rulesCount: 200
         });
 
+        this.cacheVersion = this.version + ':all-languages';
         this._workspaceRoot = options.workspaceRoot || null;
         this._extensionRoot = options.extensionRoot || null;
         this._resolvedBinary = null;
@@ -152,7 +153,11 @@ class CodeQLScanner extends ScannerAdapter {
      * Returns null when no supported non-empty source files exist (never guesses csharp!).
      */
     _detectLanguage(targetPath) {
-        if (!targetPath || !fs.existsSync(targetPath)) return null;
+        return this._detectLanguages(targetPath)[0] || null;
+    }
+
+    _detectLanguages(targetPath) {
+        if (!targetPath || !fs.existsSync(targetPath)) return [];
         let hasCs = false, hasCsproj = false, hasJava = false, hasJs = false, hasPy = false, hasCpp = false, hasGo = false;
 
         const isNonEmptyFile = (filePath) => {
@@ -179,7 +184,7 @@ class CodeQLScanner extends ScannerAdapter {
             if (!isNonEmptyFile(fullPath)) return;
             if (f.endsWith('.cs')) hasCs = true;
             else if (f.endsWith('.csproj') || f.endsWith('.sln')) hasCsproj = true;
-            else if (f.endsWith('.java') || f === 'pom.xml') hasJava = true;
+            else if (f.endsWith('.java')) hasJava = true;
             else if (f.endsWith('.js') || f.endsWith('.ts') || f.endsWith('.jsx') || f.endsWith('.tsx')) hasJs = true;
             else if (f.endsWith('.py')) hasPy = true;
             else if (f.endsWith('.cpp') || f.endsWith('.c') || f.endsWith('.h')) hasCpp = true;
@@ -191,8 +196,7 @@ class CodeQLScanner extends ScannerAdapter {
             if (st.isFile()) {
                 checkFile(targetPath, path.basename(targetPath));
             } else {
-                const scanDir = (dir, depth = 0) => {
-                    if (depth > 4) return;
+                const scanDir = dir => {
                     let entries;
                     try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
                     for (const e of entries) {
@@ -200,7 +204,7 @@ class CodeQLScanner extends ScannerAdapter {
                         if (e.name.startsWith('.') || e.name === 'node_modules' || e.name === 'bin' || e.name === 'obj') continue;
                         const full = path.join(dir, e.name);
                         if (e.isDirectory()) {
-                            if (!skipDirectory(full)) scanDir(full, depth + 1);
+                            if (!skipDirectory(full)) scanDir(full);
                             continue;
                         }
                         if (e.isFile()) checkFile(full, e.name);
@@ -210,38 +214,16 @@ class CodeQLScanner extends ScannerAdapter {
             }
         } catch {}
 
-        if (hasCs || hasCsproj) return {
-            language: 'csharp',
-            suite: 'codeql/csharp-queries:codeql-suites/csharp-code-scanning.qls',
-            buildMode: '--build-mode=none'
-        };
-        if (hasJava) return {
-            language: 'java',
-            suite: 'codeql/java-queries:codeql-suites/java-code-scanning.qls',
-            buildMode: '--build-mode=none'
-        };
-        if (hasJs) return {
-            language: 'javascript',
-            suite: 'codeql/javascript-queries:codeql-suites/javascript-code-scanning.qls',
-            buildMode: ''
-        };
-        if (hasPy) return {
-            language: 'python',
-            suite: 'codeql/python-queries:codeql-suites/python-code-scanning.qls',
-            buildMode: ''
-        };
-        if (hasCpp) return {
-            language: 'cpp',
-            suite: 'codeql/cpp-queries:codeql-suites/cpp-code-scanning.qls',
-            buildMode: '--build-mode=none'
-        };
-        if (hasGo) return {
-            language: 'go',
-            suite: 'codeql/go-queries:codeql-suites/go-code-scanning.qls',
-            buildMode: ''
-        };
-
-        return null;
+        return [
+            [hasCs || hasCsproj, 'csharp', '--build-mode=none'],
+            [hasJava, 'java', '--build-mode=none'],
+            [hasJs, 'javascript', ''],
+            [hasPy, 'python', ''],
+            [hasCpp, 'cpp', '--build-mode=none'],
+            [hasGo, 'go', '']
+        ].filter(([present]) => present).map(([, language, buildMode]) => ({
+            language, buildMode, suite: 'codeql/' + language + '-queries:codeql-suites/' + language + '-code-scanning.qls'
+        }));
     }
 
     parseSarif(sarifContent, workspaceRoot, scanId, meta = {}) {
@@ -353,6 +335,25 @@ class CodeQLScanner extends ScannerAdapter {
     }
 
     async scan(workspaceRoot, targetPath, options = {}) {
+        const languages = this._detectLanguages(targetPath || workspaceRoot);
+        if (languages.length < 2) return this._scanLanguage(workspaceRoot, targetPath, options, languages[0]);
+        const started = Date.now();
+        const results = [];
+        for (const language of languages) {
+            options.onProgress?.({ type: 'SCAN_PROGRESS', currentOperation: 'CodeQL: ' + language.language });
+            const result = await this._scanLanguage(workspaceRoot, targetPath, options, language);
+            if (result.status === SCANNER_STATUS.CANCELLED || result.status === SCANNER_STATUS.NOT_INSTALLED) return result;
+            results.push(result);
+        }
+        const completed = results.filter(result => result.status === SCANNER_STATUS.COMPLETED).length;
+        const status = completed === languages.length ? SCANNER_STATUS.COMPLETED : completed ? SCANNER_STATUS.PARTIAL : SCANNER_STATUS.FAILED;
+        this.status = status;
+        return this._buildResult(status, results.flatMap(result => result.findings), started,
+            results.flatMap((result, i) => result.errors.map(error => languages[i].language + ': ' + error)),
+            results.flatMap(result => result.warnings), completed + '/' + languages.length + ' CodeQL languages completed');
+    }
+
+    async _scanLanguage(workspaceRoot, targetPath, options, langInfo) {
         const scanId    = options.scanId || `codeql-${Date.now()}`;
         const startTime = Date.now();
         const tTotal = process.hrtime.bigint();
@@ -374,7 +375,6 @@ class CodeQLScanner extends ScannerAdapter {
         }
 
         const tDetect0 = process.hrtime.bigint();
-        const langInfo = this._detectLanguage(scanTarget);
         const discoveryMs = Number(process.hrtime.bigint() - tDetect0) / 1e6;
         if (!langInfo) {
             return {
@@ -565,9 +565,11 @@ class CodeQLScanner extends ScannerAdapter {
             }
             this.status = SCANNER_STATUS.FAILED;
             const isTimeout = err.message && (err.message.includes('ETIMEDOUT') || err.message.includes('timed out') || err.message.includes('timeout'));
+            const pythonHint = language === 'python' && /Exit status 9020/i.test(err.message)
+                ? ' Install Python 3 and verify that python --version runs in the VS Code terminal.' : '';
             const errorMsg  = isTimeout
                 ? `CodeQL analysis timed out after ${Math.round(timeoutMs / 1000)}s (incomplete execution).`
-                : `CodeQL execution error: ${err.message}`;
+                : `CodeQL execution error: ${err.message}${pythonHint}`;
 
             return this._buildResult(SCANNER_STATUS.FAILED, [], startTime, [errorMsg], [], isTimeout ? '0% (Timed out — incomplete execution)' : '0% (Execution failure)', {
                 timedOut: isTimeout,
@@ -628,7 +630,7 @@ class CodeQLScanner extends ScannerAdapter {
             let timeoutTimer = null;
 
             const child = spawn(bin, safeArgs, {
-                stdio: ['ignore', 'ignore', 'pipe'],
+                stdio: ['ignore', 'pipe', 'pipe'],
                 windowsHide: true,
                 shell: false,
                 // Extractors launch dotnet/java descendants. Terminating only
@@ -637,10 +639,21 @@ class CodeQLScanner extends ScannerAdapter {
             });
             this.activeProcess = child;
 
+            let extractorError = '';
+            let pendingLine = '';
+            child.stdout?.on('data', chunk => {
+                const lines = (pendingLine + chunk.toString()).split(/\r?\n/);
+                pendingLine = lines.pop().slice(-2048);
+                for (const line of lines) {
+                    if (/Unhandled exception|System\.\w+(?:\.\w+)*Exception|no space left|not enough space on the disk/i.test(line)) {
+                        extractorError = require('../../credentialRedaction').redactCredentials(line).slice(-1200);
+                    }
+                }
+            });
             let stderrBuf = '';
             if (child.stderr) {
                 child.stderr.on('data', (chunk) => {
-                    if (stderrBuf.length < 4096) stderrBuf += String(chunk);
+                    stderrBuf = (stderrBuf + String(chunk)).slice(-8192);
                 });
             }
 
@@ -697,7 +710,7 @@ class CodeQLScanner extends ScannerAdapter {
                 if (code === 0) {
                     return resolve();
                 }
-                const detail = stderrBuf.trim() ? `: ${stderrBuf.trim().slice(0, 400)}` : '';
+                const detail = extractorError ? ': ' + extractorError : stderrBuf.trim() ? `: ${stderrBuf.trim().slice(-2000)}` : '';
                 return reject(new Error(`CodeQL exited with code ${code}${signal ? ` (signal ${signal})` : ''}${detail}`));
             });
         });

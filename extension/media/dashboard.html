@@ -201,12 +201,12 @@
             <!-- Active Target Repository & CSV Context Bar -->
             <div class="target-context-bar" id="targetContextBar">
                 <div class="target-context-left">
-                    <div class="target-chip repo-chip" id="targetRepoChip" title="Target Repository">
+                    <div class="target-chip repo-chip" id="targetRepoChip" title="Repository selected for scanning and preparation">
                         <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor" class="target-icon">
                             <path
                                 d="M10 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z" />
                         </svg>
-                        <span class="target-label">Target Repo:</span>
+                        <span class="target-label">Scan Target:</span>
                         <span class="target-value" id="displayRepoName">Scanning workspace...</span>
                         <span class="target-identity-badge u-hidden" id="displayRepoIdentityBadge">UNMAPPED</span>
                         <button class="btn-target-browse" id="btnBrowseRepo">Change</button>
@@ -450,6 +450,14 @@
                             <div class="chart-body" id="chartStageDurationContainer">
                                 <!-- Rendered dynamically via dashboard.js using SVG -->
                             </div>
+                        </div>
+                        <div class="chart-card">
+                            <div class="chart-header"><div class="chart-title">Remediation Token Usage</div></div>
+                            <div class="chart-body" id="chartTokenUsageContainer"></div>
+                        </div>
+                        <div class="chart-card">
+                            <div class="chart-header"><div class="chart-title">Validation Confidence Results</div></div>
+                            <div class="chart-body" id="chartConfidenceContainer"></div>
                         </div>
                     </div>
 
@@ -707,6 +715,7 @@
                                             <span class="badge" id="pipelineOverallStatus">Ready</span>
                                         </div>
                                     </div>
+                                    <details class="run-usage-details"><summary>Model usage and source branch</summary><pre id="runUsage"></pre></details>
                                     <div class="scan-coverage-banner u-hidden u-mb-8" id="copilotHandoffBanner"></div>
                                     <ul class="stepper-list" id="pipelineStepper">
                                         <!-- Dynamically rendered timeline -->
@@ -819,6 +828,7 @@
                                                 <span class="diff-stat-del" id="diffStatDel">-0</span>
                                             </div>
                                             <div class="diff-actions u-flex-row u-gap-8">
+                                                <button class="btn btn-secondary btn-sm" id="btnOpenWorktree">Open verified worktree file</button>
                                                 <button class="btn btn-secondary btn-sm" id="btnOpenNativeDiff"
                                                     title="Open Native VS Code Side-by-Side Diff Editor">Open in VS Code
                                                     Diff</button>
@@ -1142,7 +1152,8 @@
                                 Comprehensive Scan runs all selected SAST, SCA, secrets/configuration, and optional CodeQL analyzers (CodeQL runs only when installed).
                             </div>
                             <div class="scan-options-row">
-                                <label class="scan-checkbox-label"><input type="checkbox" id="chkCandidate">AI candidate review of selected lines</label>
+                                <label class="scan-checkbox-label"><input type="checkbox" id="chkAssisted">AI-assisted repository scan (runs separately)</label>
+                                <label class="scan-checkbox-label"><input type="checkbox" id="chkTrivy">Trivy dependency scan</label>
                                 <label class="scan-checkbox-label"><input type="checkbox" id="chkOsv">OSV public npm dependency intelligence</label>
                                 <label class="scan-checkbox-label">
                                     <input type="checkbox" id="chkScanSecrets" checked>
@@ -1159,52 +1170,8 @@
                                 </label>
                                 <label class="scan-checkbox-label">
                                     <input type="checkbox" id="chkScanCodeql" checked>
-                                    <span><strong>GitHub CodeQL CLI</strong> (Local Semantic Engine)</span>
+                                    <span><strong>GitHub CodeQL CLI</strong> (C#, Java, Python, and other supported languages)</span>
                                 </label>
-                            </div>
-                        </div>
-
-                        <!-- CodeQL Status Panel -->
-                        <div class="scan-scope-card" id="codeqlStatusPanel">
-                            <div class="card-heading u-flex-between">
-                                <span>
-                                    <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" class="codeql-heading-icon">
-                                        <path d="M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4zm-2 16l-4-4 1.41-1.41L10 14.17l6.59-6.59L18 9l-8 8z"/>
-                                    </svg>
-                                    GitHub CodeQL CLI Status
-                                </span>
-                                <button class="btn btn-secondary btn-sm" id="btnRefreshCodeqlStatus" title="Re-check CodeQL status">↻ Refresh</button>
-                            </div>
-                            <div id="codeqlStatusContent" class="u-py-8">
-                                <div class="u-flex-row u-gap-10">
-                                    <span class="badge badge-secondary" id="codeqlStatusBadge">Checking...</span>
-                                    <span id="codeqlStatusText" class="u-font-12 u-text-secondary">Detecting CodeQL CLI installation...</span>
-                                </div>
-                                <div id="codeqlInstallGuide" class="codeql-guide-box">
-                                    <div class="u-fw-600 u-font-12 u-mb-8 u-text-primary">⚠ CodeQL CLI Not Installed</div>
-                                    <p class="u-font-11 u-text-secondary u-mb-10">
-                                        CodeQL performs semantic data-flow analysis (SQL Injection, XSS, Path Traversal, etc.) across C#, Java, JavaScript, and Python codebases.
-                                        The other 3 scanner adapters work without it.
-                                    </p>
-                                    <div class="u-flex-row u-gap-8 u-wrap u-mb-8">
-                                        <button class="btn btn-primary btn-sm" id="btnInstallCodeql" title="Auto-install CodeQL CLI to tools/codeql/">
-                                            ⬇ Auto-Install CodeQL CLI
-                                        </button>
-                                        <button class="btn btn-secondary btn-sm" id="btnCopyCodeqlInstallCmd" title="Copy install command to clipboard">
-                                            📋 Copy Install Command
-                                        </button>
-                                    </div>
-                                    <code id="codeqlInstallCmd" class="codeql-install-cmd">node scripts/setup-codeql.js</code>
-                                </div>
-                                <div id="codeqlInstalledInfo" class="codeql-installed-box">
-                                    <div class="u-fw-600 u-font-12 u-mb-4 u-text-primary">✓ CodeQL CLI Ready</div>
-                                    <div class="u-font-11 u-text-secondary">
-                                        Version: <code id="codeqlVersionDisplay" class="u-mono">--</code>
-                                    </div>
-                                    <div class="u-font-11 u-text-secondary u-mt-1">
-                                        Binary: <code id="codeqlBinaryDisplay" class="u-mono u-font-10">--</code>
-                                    </div>
-                                </div>
                             </div>
                         </div>
 
@@ -1251,7 +1218,7 @@
                         <div class="settings-grid">
                             <div class="settings-card">
                                 <div class="card-heading">Scanner AI provider</div>
-                                <p id="scannerProviderSelection">AI candidate review disabled</p>
+                                <p id="scannerProviderSelection">AI-assisted scan disabled</p>
                                 <button class="btn btn-secondary" id="configureScannerProvider">Configure scanner provider and model</button>
                             </div>
                             <div class="settings-card">

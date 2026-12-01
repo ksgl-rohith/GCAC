@@ -62,7 +62,8 @@ class ScanController {
         this.registerScanner(new NuGetAuditScanner());
         this.registerScanner(new SecretsConfigScanner());
         this.registerScanner(new (require('./adapters/osv').OsvScanner)());
-        this.registerScanner(new (require('./adapters/aiCandidate').CandidateScanner)());
+        this.registerScanner(new (require('./adapters/aiAssisted').AssistedScanner)());
+        this.registerScanner(new (require('./adapters/trivy').TrivyScanner)(options.trivyDirectory));
         this.registerScanner(new CodeQLScanner({ workspaceRoot, extensionRoot: this.extensionRoot }));
 
         this.isScanning = false;
@@ -266,7 +267,7 @@ class ScanController {
             const allRegisteredIds = Array.from(new Set(Array.from(this.scanners.values()).map(s => s.id)));
             const hasExplicitSelection = Array.isArray(scanRequest.scannerIds) && scanRequest.scannerIds.length > 0;
             const selectedIds = hasExplicitSelection
-                ? scanRequest.scannerIds
+                ? (scanRequest.scannerIds.includes('ai-assisted') ? ['ai-assisted'] : scanRequest.scannerIds)
                 : (scanMode === 'quick' ? QUICK_MODE_SCANNERS.filter(id => this.scanners.has(id)) : allRegisteredIds.filter(id => !this.scanners.get(id).optIn));
 
             const activeAdapters = [];
@@ -288,7 +289,7 @@ class ScanController {
                     ? 'Comprehensive Scan includes all selected SAST, SCA, secrets/configuration, and optional CodeQL semantic analyzers.'
                     : `Comprehensive Scan executed with explicitly selected analyzers (${activeAdapters.map(a => a.id).join(', ')}); omitted: ${omittedScanners.join(', ') || 'none'}.`);
 
-            const coverageDisclosure = activeAdapters.some(a => a.optIn) ? 'Selected adapters: ' + activeAdapters.map(a => a.name).join(', ') + '. OSV covers approved public npm versions. AI review covers only selected lines.' : baseDisclosure;
+            const coverageDisclosure = activeAdapters.some(a => a.optIn) ? 'Selected adapters: ' + activeAdapters.map(a => a.name).join(', ') + '.' : baseDisclosure;
 
             emitProgress({
                 type: 'SCAN_STARTED',
@@ -499,7 +500,7 @@ class ScanController {
                         targetRelativePath,
                         inputHash: inputFingerprint.inputHash,
                         scannerId: scanner.id,
-                        scannerVersion: scanner.version,
+                        scannerVersion: scanner.cacheVersion || scanner.version,
                         ruleConfigHash,
                         toolchainHash: toolchainContextHash,
                         isAdvisoryDependent: scanner.id === 'nuget-audit'
@@ -551,7 +552,7 @@ class ScanController {
                         scanMode,
                         // Let adapters choose a workload-appropriate default.
                         timeoutMs: scanRequest.scannerTimeouts?.[scanner.id] ?? scanRequest.timeoutMs,
-                        selectCandidateContext: scanRequest.selectCandidateContext,
+                        approveRepositoryScan: scanRequest.approveRepositoryScan,
                         approvePackages: scanRequest.approvePackages,
                         advisorySnapshotPath: scanRequest.advisorySnapshotPath,
                         extensionRoot: this.extensionRoot,

@@ -268,6 +268,7 @@ class ContainerSandboxBackend extends ExecutionBackend {
         const safeEnv = buildSanitizedContainerEnv(env);
         const containerArgs = [
             'run',
+            ...(spec.requirePrePulledImage === false ? [] : ['--pull=never']),
             '--name', containerName,
             '--rm',
             '--init',
@@ -333,15 +334,41 @@ class ContainerSandboxBackend extends ExecutionBackend {
 
         const instanceId = request.instanceId || `gcac-${crypto.randomBytes(6).toString('hex')}`;
         const containerName = `gcac-${instanceId.replace(/[^a-zA-Z0-9_.-]/g, '').slice(0, 48)}`;
+        const usesMaven = request.operation === 'MAVEN_TEST' || request.operation === 'MAVEN_COMPILE';
+        const seed = usesMaven && policy.appCacheDir ? path.join(policy.appCacheDir, 'm2') : null;
+        if (seed && fs.existsSync(seed)) {
+            const check = this.validatePolicy(request, { ...policy, mounts: [fs.realpathSync(seed)] });
+            if (!check.valid) throw new SandboxPolicyError(check.reason, 'CONTAINER_POLICY_VIOLATION');
+        }
+        const hostUser = usesMaven && process.getuid && process.getgid ? `${process.getuid()}:${process.getgid()}` : '';
 
         const staged = this.stagingManager.stageWorkspace({
             instanceId,
             runId: request.runId,
             sourceRoot: request.workspaceRef,
             allowGitMetadata: policy.allowGitMetadata === true,
-            allowCacheReuse: policy.allowCacheReuse === true,
-            appCacheDir: policy.appCacheDir || null
+            allowCacheReuse: !usesMaven && policy.allowCacheReuse === true,
+            appCacheDir: usesMaven ? null : policy.appCacheDir || null
         });
+
+        if (usesMaven) {
+            try {
+                const localRepo = path.join(staged.cacheDir, 'm2');
+                fs.mkdirSync(localRepo);
+                if (seed && fs.existsSync(seed)) {
+                    fs.cpSync(seed, localRepo, { recursive: true, filter: source => {
+                        const info = fs.lstatSync(source);
+                        if (!info.isFile() && !info.isDirectory()) {
+                            throw new SandboxPolicyError('The prepared Maven cache contains an unsupported entry.', 'MAVEN_CACHE_INVALID');
+                        }
+                        return true;
+                    } });
+                }
+            } catch (error) {
+                this.stagingManager.cleanupStaging(staged.instanceDir);
+                throw error;
+            }
+        }
 
         const policyMounts = [
             { source: staged.workDir, target: '/sandbox-work' },
@@ -352,6 +379,8 @@ class ContainerSandboxBackend extends ExecutionBackend {
 
         const mergedPolicy = {
             ...policy,
+            uidGid: policy.uidGid || (SAFE_UID_GID_REGEX.test(hostUser) ? hostUser : undefined),
+            cacheMountMode: usesMaven ? 'rw' : policy.cacheMountMode,
             mounts: policyMounts,
             originalWorkspaceRoot: request.originalWorkspaceRoot || null
         };
@@ -399,6 +428,7 @@ class ContainerSandboxBackend extends ExecutionBackend {
             runId: preparedEnv.runId,
             vulnerabilityId: preparedEnv.vulnerabilityId,
             imageRef: preparedEnv.policy.imageRef,
+            requirePrePulledImage: preparedEnv.policy.requirePrePulledImage,
             policy: preparedEnv.policy,
             request,
             platform: preparedEnv.policy.platform || mapHostArchToContainerPlatform(process.arch),
@@ -428,29 +458,24 @@ class ContainerSandboxBackend extends ExecutionBackend {
             preparedEnv.markCancelled = () => probe.abort();
             let error;
             let timedOut = false;
-            for (let attempt = 0; attempt < 2 && !probe.signal.aborted; attempt++) {
-                try {
-                    await this.inspectImageFn(preparedEnv.binaryPath, ['image', 'inspect', '--format', '{{.Id}}', preparedEnv.policy.imageRef], {
-                        timeout: inspectTimeout, signal: probe.signal, shell: false, windowsHide: true
-                    });
-                    error = null;
-                    break;
-                } catch (failure) {
-                    error = failure;
-                    timedOut = failure.code === 'ETIMEDOUT' || (failure.killed === true && failure.signal === 'SIGTERM');
-                    if (!timedOut) break;
-                }
+            try {
+                await this.inspectImageFn(preparedEnv.binaryPath, ['image', 'inspect', '--format', '{{.Id}}', preparedEnv.policy.imageRef], {
+                    timeout: inspectTimeout, signal: probe.signal, shell: false, windowsHide: true
+                });
+            } catch (failure) {
+                error = failure;
+                // The bounded run checks the same pinned digest locally with --pull=never.
+                timedOut = failure.code === 'ETIMEDOUT' || (failure.killed === true && failure.signal === 'SIGTERM');
             }
             preparedEnv.markCancelled = null;
             const cancelled = probe.signal.aborted;
-            if (error || cancelled) {
+            if ((error && !timedOut) || cancelled) {
                 const missing = /no such (?:image|object)|image not known/i.test(String(error?.stderr || ''));
-                const reasonCode = cancelled ? 'CANCELLED' : timedOut ? 'TIMED_OUT' : missing ? 'TOOLCHAIN_IMAGE_UNAVAILABLE' : 'SANDBOX_UNAVAILABLE';
-                const reason = cancelled ? 'Cancelled before the test container was launched.' : timedOut
-                    ? `${preparedEnv.runtime} did not respond to two checks for the approved image. Retry this stage when the container runtime is responsive.` : missing
+                const reasonCode = cancelled ? 'CANCELLED' : missing ? 'TOOLCHAIN_IMAGE_UNAVAILABLE' : 'SANDBOX_UNAVAILABLE';
+                const reason = cancelled ? 'Cancelled before the test container was launched.' : missing
                     ? `Approved image '${preparedEnv.policy.imageRef}' is absent. Run '${preparedEnv.runtime} pull ${preparedEnv.policy.imageRef}', then retry.`
                     : `Could not inspect the approved image with ${preparedEnv.runtime}. Check the container runtime and retry.`;
-                const machineStatus = cancelled ? OUTCOME_STATUS.CANCELLED : timedOut ? OUTCOME_STATUS.TIMED_OUT : OUTCOME_STATUS.COULD_NOT_RUN;
+                const machineStatus = cancelled ? OUTCOME_STATUS.CANCELLED : OUTCOME_STATUS.COULD_NOT_RUN;
                 const endTs = new Date();
                 const evidence = {
                     instanceId: preparedEnv.instanceId,
@@ -459,7 +484,7 @@ class ContainerSandboxBackend extends ExecutionBackend {
                     backendType: this.backendType,
                     runtime: preparedEnv.runtime,
                     sandboxStatus: SANDBOX_READINESS.SANDBOX_UNAVAILABLE,
-                    lifecycleState: cancelled ? SANDBOX_LIFECYCLE_STATES.CANCELLED : timedOut ? SANDBOX_LIFECYCLE_STATES.TIMED_OUT : SANDBOX_LIFECYCLE_STATES.BLOCKED,
+                    lifecycleState: cancelled ? SANDBOX_LIFECYCLE_STATES.CANCELLED : SANDBOX_LIFECYCLE_STATES.BLOCKED,
                     machineStatus,
                     status: machineStatus,
                     failureCategory: reasonCode,
@@ -473,7 +498,7 @@ class ContainerSandboxBackend extends ExecutionBackend {
                     endTime: endTs.toISOString(),
                     durationMs: Date.now() - startMs,
                     exitCode: null,
-                    timedOut: !cancelled && timedOut,
+                    timedOut: false,
                     cancelled,
                     stdout: '',
                     stderr: reason,

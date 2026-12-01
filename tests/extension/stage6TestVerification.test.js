@@ -37,7 +37,7 @@ const { FindingsStore } = require('../../extension/scanning/findingsStore');
 const WORKSPACE_ROOT = path.resolve(__dirname, '../..');
 
 function makeTempDir(prefix = 'gcac-test-s6-') {
-    const p = path.join('/tmp', `${prefix}${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+    const p = path.join(require('os').tmpdir(), `${prefix}${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
     fs.mkdirSync(p, { recursive: true });
     return p;
 }

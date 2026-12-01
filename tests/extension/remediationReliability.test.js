@@ -8,7 +8,7 @@ const { extractProposedPatch, applyExactPatch } = require('../../extension/patch
 const { formatTerminalConclusionMarkdown } = require('../../extension/copilotOutputFormatter');
 const { normalizeCanonicalRunState } = require('../../extension/runStateContract');
 const { refreshSnapshot, readSnapshot, inRange, compareVersions } = require('../../extension/scanning/nugetAdvisories');
-const { auditResolvedProjects } = require('../../extension/scanning/nugetOfflineAudit');
+const { auditResolvedProjects, findReferencedNugetOwner } = require('../../extension/scanning/nugetOfflineAudit');
 const { NuGetAuditScanner } = require('../../extension/scanning/adapters/nugetAuditScanner');
 const { CodeQLScanner } = require('../../extension/scanning/adapters/codeqlScanner');
 async function run() {
@@ -88,6 +88,14 @@ async function run() {
         assert.strictEqual(partial.findings.length, 1, 'Retain genuine transitive findings even when feed coverage is incomplete');
         fs.writeFileSync(project, '<Project><PackageReference Include="Example" Version="3.0.0" /></Project>');
         assert.throws(() => auditResolvedProjects(root, snapshot), /differ|predates/);
+        fs.writeFileSync(project, '<Project><ItemGroup><PackageReference Include="Example" Version="1.0.0" /></ItemGroup></Project>');
+        const dependentProject = path.join(root, 'tests', 'Tests.csproj');
+        const dependentManifest = '<Project><ItemGroup><ProjectReference Include="../App.csproj" /></ItemGroup></Project>';
+        assert.strictEqual(findReferencedNugetOwner(root, dependentProject, dependentManifest, 'Example', '1.0.0'), 'App.csproj');
+        assert.strictEqual(findReferencedNugetOwner(root, dependentProject, dependentManifest, 'Example', '2.0.0'), null);
+        assert.strictEqual(findReferencedNugetOwner(root, dependentProject,
+            dependentManifest.replace('</ItemGroup>', '<PackageReference Include="Example" Version="1.0.0" /></ItemGroup>'),
+            'Example', '1.0.0'), null);
         const codeql = new CodeQLScanner();
         codeql.isAvailable = async () => ({ available: true, binaryPath: 'codeql' });
         const calls = [];

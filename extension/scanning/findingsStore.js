@@ -184,7 +184,7 @@ class FindingsStore {
                 if (finding.applicationIdentitySource) match.applicationIdentitySource = finding.applicationIdentitySource;
                 if (finding.projectPath) match.projectPath = finding.projectPath;
                 if (finding.technology && finding.technology !== 'unknown') match.technology = finding.technology;
-                if (match.status === 'Resolved') {
+                if (match.status === 'Resolved' && !rawFinding.fromCache) {
                     match.status = 'Detected';
                 }
                 updated++;

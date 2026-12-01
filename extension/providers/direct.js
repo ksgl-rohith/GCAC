@@ -4,6 +4,7 @@ const { outboundContextGate } = require('../outboundContextGate');
 const { redactCredentials } = require('../credentialRedaction');
 
 const responseFields = {
+    assistedScan: ['findings'],
     candidate: ['found', 'line', 'cwe', 'reasoning', 'limitations'],
     classification: [
         'cwe',
@@ -22,7 +23,8 @@ const responseFields = {
 function schema(operation) {
     const properties = {};
     for (const key of responseFields[operation]) {
-        if (key === 'found') properties[key] = { type: 'boolean' };
+        if (key === 'findings') properties[key] = { type: 'array', items: schema('candidate'), maxItems: 20 };
+        else if (key === 'found') properties[key] = { type: 'boolean' };
         else if (key === 'line') properties[key] = { type: 'integer', minimum: 0 };
         else if (key === 'confidence') properties[key] = { type: 'number', minimum: 0, maximum: 100 };
         else if (key === 'auditChecks')
@@ -62,6 +64,10 @@ function validate(operation, content) {
     for (const key of fields) {
         const value = result[key];
         let valid = validText(value);
+        if (key === 'findings') {
+            valid = Array.isArray(value) && value.length <= 20;
+            if (valid) for (const finding of value) validate('candidate', JSON.stringify(finding));
+        }
         if (key === 'found') valid = typeof value === 'boolean';
         if (key === 'line') valid = Number.isInteger(value) && value >= 0;
         if (key === 'confidence') valid = Number.isFinite(value) && value >= 0 && value <= 100;
@@ -137,10 +143,7 @@ class Ollama {
             result.message?.tool_calls?.length
         )
             throw Error('Incomplete or unexpected local inference');
-        this.lastUsage = {};
-        if (Number.isSafeInteger(result.prompt_eval_count))
-            this.lastUsage.prompt_tokens = result.prompt_eval_count;
-        if (Number.isSafeInteger(result.eval_count)) this.lastUsage.completion_tokens = result.eval_count;
+        options.onUsage?.({ prompt_tokens: result.prompt_eval_count, completion_tokens: result.eval_count });
         return result.message?.content;
     }
 }
@@ -171,20 +174,24 @@ class DirectClient {
         const prompt = redactCredentials(rawPrompt);
         const sourceCode = redactCredentials(context.sourceCode);
         outboundContextGate.assertAllowed({ ...context, prompt, sourceCode });
-        const content = await this.adapter.infer(this.model, prompt, {
-            cancellationToken: context.cancellationToken,
-            schema: schema(context.operation)
-        });
-        const value = validate(context.operation, content);
-        this.requests.push({
-            operation: context.operation,
-            model: this.model,
-            provider: this.adapter.id,
-            bytes: Buffer.byteLength(prompt),
-            usage: this.adapter.lastUsage,
-            contractVersion: 1
-        });
-        return value;
+        const started = Date.now();
+        const record = { operation: context.operation, model: this.model, provider: this.adapter.id,
+            bytes: Buffer.byteLength(prompt), contractVersion: 1, completed: false };
+        try {
+            const content = await this.adapter.infer(this.model, prompt, {
+                cancellationToken: context.cancellationToken,
+                onUsage: usage => { record.usage = usage; },
+                ...(this.adapter.id === 'ollama' && context.operation === 'assistedScan' && Number.isFinite(context.timeoutMs)
+                    ? { timeout: Math.min(1800000, Math.max(30000, context.timeoutMs)) } : {}),
+                schema: schema(context.operation)
+            });
+            const value = validate(context.operation, content);
+            record.completed = true;
+            return value;
+        } finally {
+            record.durationMs = Date.now() - started;
+            this.requests.push(record);
+        }
     }
     async generateCompletion(prompt, context) {
         return JSON.stringify(await this.generateJson(prompt, context));

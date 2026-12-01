@@ -29,6 +29,10 @@ async function run() {
         assert(failure.rootError.includes('NETSDK1064'));
         const report = '<TestRun><ResultSummary outcome="Completed"><Counters total="1" executed="1" passed="1" failed="0" notExecuted="0" /></ResultSummary></TestRun>';
         assert.strictEqual(aggregateTrxReports([report, report]).testsTotal, 2);
+        const named = report.replace('<ResultSummary', '<UnitTestResult testName="Suite.Example" outcome="Passed" duration="00:00:01" /><ResultSummary');
+        assert.deepStrictEqual(aggregateTrxReports([named, named]).testCases, Array(2).fill({
+            testName: 'Suite.Example', outcome: 'Passed', duration: '00:00:01'
+        }));
         assert.strictEqual(aggregateTrxReports([report, '<TestRun>']).valid, false);
         fs.mkdirSync(path.join(source, 'TestResults'));
         fs.writeFileSync(path.join(source, 'TestResults', 'stale.trx'), report);

@@ -57,7 +57,7 @@ class OpenAIChat {
             });
             if (result.stop_reason !== 'end_turn' || result.content?.length !== 1 || result.content[0].type !== 'text')
                 throw Error('Incomplete or refused Claude response');
-            this.lastUsage = { prompt_tokens: result.usage?.input_tokens, completion_tokens: result.usage?.output_tokens };
+            options.onUsage?.({ prompt_tokens: result.usage?.input_tokens, completion_tokens: result.usage?.output_tokens });
             return result.content[0].text;
         }
         const result = await this.call('chat/completions', {
@@ -65,18 +65,20 @@ class OpenAIChat {
             body: {
                 model,
                 ...(this.id === 'openai' ? { store: false } : {}),
-                response_format: { type: 'json_object' },
+                response_format: this.id === 'gemini' && options.schema?.properties?.findings
+                    ? { type: 'json_schema', json_schema: { name: 'repository_findings', schema: options.schema } }
+                    : { type: 'json_object' },
                 messages: [{ role: 'user', content: prompt }]
             }
         });
         const choice = result.choices?.[0];
         if (choice?.finish_reason !== 'stop' || choice.message?.refusal || choice.message?.tool_calls)
             throw Error('Incomplete or refused external inference');
-        this.lastUsage = Object.fromEntries(
+        options.onUsage?.(Object.fromEntries(
             ['prompt_tokens', 'completion_tokens', 'total_tokens']
                 .filter((key) => Number.isSafeInteger(result.usage?.[key]))
                 .map((key) => [key, result.usage[key]])
-        );
+        ));
         return choice.message?.content;
     }
 }

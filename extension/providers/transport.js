@@ -75,7 +75,13 @@ async function requestJson(url, { body, key, provider, endpoint, cancellationTok
                 (res) => {
                     res.on('error', () => reject(Error(signal.signal.aborted ? abortMessage() : 'Provider response interrupted')));
                     if (res.statusCode !== 200 && res.statusCode !== 429) {
-                        const error = Error('Provider HTTP ' + res.statusCode);
+                        const hint = {
+                            400: 'request rejected; check model support for chat and structured JSON output',
+                            401: 'authentication failed; check the selected provider API key',
+                            403: 'access denied; check API key restrictions and project permissions',
+                            404: 'model or endpoint unavailable; check the model ID and endpoint'
+                        }[res.statusCode];
+                        const error = Error('Provider HTTP ' + res.statusCode + (hint ? ': ' + hint : ''));
                         error.status = res.statusCode;
                         reject(error);
                         res.destroy();
@@ -92,18 +98,23 @@ async function requestJson(url, { body, key, provider, endpoint, cancellationTok
                     });
                     res.on('end', () => {
                         if (res.statusCode === 429) {
-                            let quota = false;
-                            try {
-                                quota =
-                                    JSON.parse(Buffer.concat(chunks).toString()).error?.code ===
-                                    'insufficient_quota';
-                            } catch {}
-                            const error = Error(
-                                quota
-                                    ? 'Provider HTTP 429: quota exhausted'
-                                    : 'Provider HTTP 429: rate limited'
-                            );
+                            let detail;
+                            try { detail = JSON.parse(Buffer.concat(chunks).toString()).error; } catch {}
+                            const details = Array.isArray(detail?.details) ? detail.details : [];
+                            const exhausted = detail?.code === 'insufficient_quota' || details.some(item =>
+                                Array.isArray(item?.violations) && item.violations.some(v =>
+                                    String(v?.quotaValue) === '0' || /perday|daily/i.test(v?.quotaId || '')));
+                            const header = res.headers?.['retry-after'];
+                            const seconds = /^\d+$/.test(header) ? Number(header) : (Date.parse(header) - Date.now()) / 1000;
+                            const retryInfo = details.find(item => /RetryInfo$/.test(item?.['@type']));
+                            const delay = /^(\d+(?:\.\d+)?)s$/.exec(retryInfo?.retryDelay || '');
+                            const delays = [seconds, delay ? Number(delay[1]) : NaN].filter(Number.isFinite);
+                            const retryAfterMs = delays.length ? Math.max(0, Math.ceil(Math.max(...delays) * 1000)) : undefined;
+                            const error = Error('Provider HTTP 429: ' + (exhausted ? 'quota exhausted' : 'rate limited') +
+                                (retryAfterMs !== undefined ? ' (retry after ' + Math.ceil(retryAfterMs / 1000) + ' seconds)' : ''));
                             error.status = 429;
+                            error.quotaExhausted = exhausted;
+                            error.retryAfterMs = retryAfterMs;
                             return reject(error);
                         }
                         try {

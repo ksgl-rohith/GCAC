@@ -370,7 +370,7 @@ class DotnetSecurityScanner extends ScannerAdapter {
         if (!gwRes.executed || gwRes.timedOut || gwRes.cancelled ||
             gwRes.machineStatus === OUTCOME_STATUS.BLOCKED ||
             gwRes.machineStatus === OUTCOME_STATUS.COULD_NOT_RUN) {
-            const diagMsg = `Target repository '${repoLabel}' (${profile.targetFramework || 'dotnet'} -> ${profile.profileId}): ${gwRes.reason || gwRes.summary || 'SANDBOX_UNAVAILABLE'}`;
+            const diagMsg = `Target repository '${repoLabel}' (${profile.targetFramework || 'dotnet'} -> ${profile.profileId}): ${gwRes.reasonCode || gwRes.machineStatus || 'BLOCKED'}: ${gwRes.reason || gwRes.summary || 'SANDBOX_UNAVAILABLE'}`;
             return {
                 scannerId: this.id,
                 status: gwRes.cancelled ? SCANNER_STATUS.CANCELLED : SCANNER_STATUS.FAILED,

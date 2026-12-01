@@ -122,6 +122,7 @@ class RemediationEngine {
         this.extensionRoot = options.extensionRoot || path.resolve(__dirname, '..');
         this.llmClient = options.llmClient || llmClient;
         this.providerHost = options.providerHost;
+        this.aiFindingReview = options.aiFindingReview;
         this.runBaselineTests = options.testRunner?.runBaselineTests || runBaselineTests;
         this.runPostFixTests = options.testRunner?.runPostFixTests || runPostFixTests;
         this.compileProposal = options.compileProposal || require('./proposalCompilation').compileProposal;
@@ -836,7 +837,8 @@ class RemediationEngine {
         }
 
         const transientEligible = isInterruptedReload
-            || ['TIMED_OUT', 'CANCELLED', 'RUNNER_CRASH', 'INTERRUPTED_BY_RELOAD', 'SCAN_FAILED_TRANSIENT', 'GITHUB_PUBLICATION_FAILED'].includes(failureCategory)
+            || ['TIMED_OUT', 'CANCELLED', 'RUNNER_CRASH', 'INTERRUPTED_BY_RELOAD', 'SCAN_FAILED_TRANSIENT',
+                'GITHUB_PUBLICATION_FAILED', 'AZURE_PUBLICATION_FAILED'].includes(failureCategory)
             || ((failureCategory === 'SANDBOX_UNAVAILABLE' || failureCategory === 'TEST_TOOL_MISSING') && envRecovered)
             || (failureCategory === 'TOOLCHAIN_IMAGE_UNAVAILABLE' && toolchainRecovered);
 
@@ -1146,7 +1148,7 @@ class RemediationEngine {
         if (options.isFinalApproved && ((options.publishPullRequest === true && options.closeLocally === true) ||
             (options.publishPullRequest === true && prior?.publicationPlan?.status !== 'READY') ||
             (prior?.publicationPlan?.status === 'READY' && options.publishPullRequest !== true && options.closeLocally !== true))) {
-            throw new Error('PUBLICATION_CONSENT_REQUIRED: Choose local closure or authorize the reviewed GitHub pull request.');
+            throw new Error('PUBLICATION_CONSENT_REQUIRED: Choose local closure or authorize the reviewed pull request.');
         }
         if (options.isHumanApproved && !options.isFinalApproved && !options.retryFromStage && prior?.approvalRecord?.consumedAtStage5) {
             if (!prior.patchAppliedAtStage5) throw new Error('APPROVAL_ALREADY_CONSUMED: Patch application needs recovery; approval cannot be replayed.');
@@ -1302,7 +1304,7 @@ class RemediationEngine {
         if (!finding && this.findingsStore) {
             const scannedItem = this.findingsStore.getFindingById(vulnerabilityId);
             if (scannedItem) {
-                if (scannedItem.sourceClassification === 'AI_CANDIDATE' || scannedItem.isHistorical) throw Error('Requires a current, independently confirmed finding');
+                if (scannedItem.isHistorical || (scannedItem.sourceClassification === 'AI_CANDIDATE' && !this.aiFindingReview?.confirmed(scannedItem))) throw Error('Requires a current, independently confirmed finding');
                 finding = scannedItem.toCsvCompatibleRecord();
                 isScannedFinding = true;
             }
@@ -1350,7 +1352,7 @@ class RemediationEngine {
                     const manifest = assertPathWithinWorkspace(finding.Location_Path, resolvedRepositoryPath);
                     repositoryNugetUpgrade = { upgrade, source: fs.readFileSync(manifest, 'utf8') };
                 }
-                if (upgrade) finding = { ...finding, Fixed_Version: upgrade.version, Remediation_Guidance: upgrade.transitive
+                if (upgrade?.version) finding = { ...finding, Fixed_Version: upgrade.version, Remediation_Guidance: upgrade.transitive
                     ? `Pin the resolved transitive package '${finding.Package_Name}' in the project at verified version ${upgrade.version} and validate the restored graph.`
                     : finding.Remediation_Guidance };
             } catch (error) {
@@ -1432,6 +1434,8 @@ class RemediationEngine {
 
         const provider = ((isApproved || isRetryExecution) ? existingState?.provider : options.provider) || { id: 'copilot' };
         const modelClient = provider.id === 'copilot' ? this.llmClient : this.providerHost.client(provider, resolvedRepositoryPath);
+        const requests = modelClient.requests || [];
+        const priorRequests = (isApproved || isRetryExecution) ? existingState?.providerRequests || [] : [];
         const runId = ((isApproved || isRetryExecution) && existingState && existingState.runId)
             ? (options.runId || existingState.runId)
             : crypto.randomUUID();
@@ -1565,8 +1569,10 @@ class RemediationEngine {
                 throw error;
             }
         }
-        if (sourceCode) {
-            this._screenUntrustedText(sourceCode, `source:${targetRelPath}`, TRUST_CLASSES.UNTRUSTED_SOURCE_CODE, runId, targetRelPath, screeningRecords, chainEvents);
+        // UTF-8 decoding retains the file signature. Keep original bytes for hashes and exact edits.
+        const sourceText = sourceCode.replace(/^\uFEFF/, '');
+        if (sourceText) {
+            this._screenUntrustedText(sourceText, `source:${targetRelPath}`, TRUST_CLASSES.UNTRUSTED_SOURCE_CODE, runId, targetRelPath, screeningRecords, chainEvents);
         }
         const readmeCandidate = path.join(isolatedWorkspace.isolatedRepoPath, 'README.md');
         if (fs.existsSync(readmeCandidate) && fs.statSync(readmeCandidate).isFile()) {
@@ -1596,12 +1602,18 @@ class RemediationEngine {
             (proposedCryptoContract.sourceSha256 === baseSourceSha256 ||
                 (existingState?.stage4Approved && existingState.patchAppliedAtStage5 && proposedCryptoContract.sourceSha256 === existingState.baseTargetSha256 && baseSourceSha256 === existingState.expectedPostApplySha256))
             ? proposedCryptoContract : null;
-        remediationDecision = (isApproved ? existingState?.remediationDecision : null) || evaluateRemediationStrategy({
+        const upstreamDependencyProject = !existingState?.patchAppliedAtStage5 && isScannedFinding &&
+            finding.Scanner_ID === 'nuget-audit' && /\.csproj$/i.test(targetRelPath)
+            ? require('./scanning/nugetOfflineAudit').findReferencedNugetOwner(isolatedWorkspace.isolatedRepoPath,
+                sourceFilePath, sourceCode, finding.Package_Name, finding.Current_Version)
+            : null;
+        remediationDecision = (isApproved && !upstreamDependencyProject ? existingState?.remediationDecision : null) || evaluateRemediationStrategy({
             finding: minimizedFinding,
             sourceCode,
             ownershipClassification,
             localDevelopment: this.isLocalDevelopment,
-            cryptoMigrationContract
+            cryptoMigrationContract,
+            upstreamDependencyProject
         });
         sourceToSinkEvidence = existingState?.sourceToSinkEvidence || extractSourceToSinkEvidence({
             finding: minimizedFinding,
@@ -1670,7 +1682,12 @@ class RemediationEngine {
 
             canonicalStages[1].status = 'blocked';
             canonicalStages[1].summary = remediationDecision.blockingReason;
-            for (let i = 2; i < canonicalStages.length; i++) canonicalStages[i].status = 'not_started';
+            for (let i = 2; i < canonicalStages.length; i++) {
+                canonicalStages[i].status = 'not_started';
+                canonicalStages[i].summary = 'Not started (prerequisites blocked).';
+            }
+            onProgress({ type: 'STAGE_BLOCKED', stageId: 'classification', stageNumber: 2,
+                failureCategory: 'MANUAL_REVIEW_REQUIRED', summary: remediationDecision.blockingReason });
             this.saveRunState(finding.Vulnerability_ID, {
                 provider,
                 runId, attemptId, attemptNumber, vulnerabilityId: finding.Vulnerability_ID,
@@ -1679,7 +1696,7 @@ class RemediationEngine {
                 workflowLifecycle: 'BLOCKED', securityValidationOutcome: 'NOT_EXECUTED',
                 approvalDecision: 'NOT_REQUESTED', formalClosure: 'OPEN', findingState: 'OPEN',
                 failureCategory: 'MANUAL_REVIEW_REQUIRED', failureReason: remediationDecision.blockingReason,
-                stages: canonicalStages, remediationDecision, isolatedWorkspace,
+                stages: canonicalStages, lastAppliedSeq: canonicalSeq, remediationDecision, isolatedWorkspace,
                 patchDiff: null, proposedDiffSha256: null, approvalRecord: null, stage4Approved: false,
                 reportPath, updatedAt: now()
             });
@@ -1699,9 +1716,11 @@ class RemediationEngine {
         }
 
         // Verify real LLM is available before proceeding
-        const availableModels = await modelClient.getAvailableModels({ cancellationToken: options.cancellationToken });
+        const availableModels = await modelClient.getAvailableModels({ cancellationToken: options.cancellationToken, model: provider.model });
         if (availableModels.length === 0) {
-            const errText = 'No real Language Model available. Please ensure GitHub Copilot is installed and active in VS Code (or configure an LLM API provider). The pipeline strictly prohibits fake templates.';
+            const errText = provider.model && provider.id === 'copilot'
+                ? `Selected GitHub Copilot model "${provider.model}" is unavailable. Check model access in VS Code or choose another model for a new run.`
+                : 'No language model available. Sign in to GitHub Copilot in VS Code or configure an AI provider.';
             log('ERROR', errText);
             throw new Error(errText);
         }
@@ -1709,7 +1728,7 @@ class RemediationEngine {
         log('DISCOVERY', `Connected to real LLM backend: ${activeModelName} (${availableModels[0].family || availableModels[0].vendor})`);
 
         const sourceRedactor = createCredentialRedactor();
-        const modelSourceCode = sourceRedactor.redactSource(sourceCode);
+        const modelSourceCode = sourceRedactor.redactSource(sourceText);
         const findingLine = Math.max(1, Number(minimizedFinding.Line_Number) || 1);
         const contextStart = Math.max(0, findingLine - 21);
         const numberedCode = modelSourceCode
@@ -1717,6 +1736,8 @@ class RemediationEngine {
             : 'No source code available on disk.';
 
         const llmCallContext = {
+            onModelRequest: request => requests.push(request),
+            model: provider.model,
             runId,
             cancellationToken: options.cancellationToken,
             filePath: targetRelPath,
@@ -1821,7 +1842,7 @@ Perform an objective ADVISORY classification (scanner severity remains authorita
             } catch (err) {
                 if (modelClient.strict || err.name === 'OutboundContextBlockedError' || (options.cancellationToken?.isCancellationRequested && currentStageNumber < 6)) throw err;
                 log('CLASSIFY', `LLM JSON parse note: ${err.message}. Retrying with completion...`);
-                const fallbackText = await modelClient.generateCompletion(classifyPrompt, { ...llmCallContext, sourceCode: '' });
+                const fallbackText = await modelClient.generateCompletion(classifyPrompt, { ...llmCallContext, operation: 'classification', sourceCode: '' });
                 this._screenUntrustedText(fallbackText, 'llm:classificationFallback', TRUST_CLASSES.UNTRUSTED_MODEL_RESPONSE, runId, targetRelPath, screeningRecords, chainEvents);
                 classification = {
                     cwe: minimizedFinding.Detailed_Name || 'CWE-Unknown',
@@ -1916,7 +1937,7 @@ Perform complete analysis and return a JSON object with EXACTLY these keys:
                 rca = await modelClient.generateJson(rcaPrompt, { ...llmCallContext, operation: 'analysis' });
             } catch (err) {
                 if (modelClient.strict || err.name === 'OutboundContextBlockedError' || (options.cancellationToken?.isCancellationRequested && currentStageNumber < 6)) throw err;
-                const rawRca = await modelClient.generateCompletion(rcaPrompt, llmCallContext);
+                const rawRca = await modelClient.generateCompletion(rcaPrompt, { ...llmCallContext, operation: 'analysis' });
                 this._screenUntrustedText(rawRca, 'llm:rcaFallback', TRUST_CLASSES.UNTRUSTED_MODEL_RESPONSE, runId, targetRelPath, screeningRecords, chainEvents);
                 rca = {
                     dataFlow: `Source parameter propagates unvalidated to sensitive sink execution in ${path.basename(targetRelPath)}.`,
@@ -2232,7 +2253,7 @@ Return exactly this JSON shape:
 
         const stage4StatePayload = {
             provider, proposalSource,
-            providerRequests: [...((isApproved || isRetryExecution) ? existingState?.providerRequests || [] : []), ...(modelClient.requests || [])],
+            providerRequests: [...priorRequests, ...requests],
             executionMode: this.executionMode,
             developmentBaselineConsent: existingState?.developmentBaselineConsent || null,
             runId,
@@ -2653,6 +2674,7 @@ Genuine Test Verification Result:
 - Tests Total: ${postFixValidation.testsTotal || 0}, Passed: ${postFixValidation.testsPassed || 0}, Failed: ${postFixValidation.testsFailed || 0}
 
 Post-Remediation Re-Scan Verification:
+- Scope: ${reScanVerification ? finding.Location_Path : 'N/A'}
 - Status: ${reScanVerification ? `${reScanVerification.status} (${reScanMachineOutcome})` : 'NOT APPLICABLE (No scanner source)'}
 - Summary: ${reScanVerification ? reScanVerification.reason : 'N/A'}
 
@@ -2661,6 +2683,7 @@ MANDATORY AUDIT CRITERIA:
 2. If testsTotal is 0, you MUST NOT return "PASS".
 3. If targeted re-scan status is STILL_PRESENT, REGRESSION_DETECTED, or NOT_VERIFIED, you MUST NOT return "PASS".
 4. Only return "PASS" if the code eliminates the root cause AND genuine executed tests (>0) passed cleanly.
+5. Treat the targeted re-scan as evidence for its stated scope. Explain which part of the remediation needs to change if the root cause remains.
 
 Return a JSON object with EXACTLY these keys:
 {
@@ -2705,10 +2728,7 @@ Return a JSON object with EXACTLY these keys:
             suppressionDetected: stageSuppressionDetected
         });
 
-        if (modelClient.requests?.length) {
-            const reviewRequest = modelClient.requests.findLast(request => request.operation === 'review');
-            if (reviewRequest) currentState.providerRequests.push(reviewRequest);
-        }
+        currentState.providerRequests = [...priorRequests, ...requests];
         delete securityReview.score;
         if (outcomeEvaluation.finalValidationOutcome !== OUTCOME_STATUS.PASSED) {
             securityReview.rating = outcomeEvaluation.legacyFinalValidationStatus;
@@ -2780,7 +2800,9 @@ Return a JSON object with EXACTLY these keys:
                 : (reScanVerification?.machineStatus === OUTCOME_STATUS.REGRESSION_DETECTED ? 'REGRESSION_DETECTED' : (!outcomeEvaluation.isResolved ? 'SECURITY_VERIFICATION_INCOMPLETE' : null)));
         const derivedFailureReason = !outcomeEvaluation.isResolved
             ? ((hasPostTestFailure && (postFixValidation.rootError || postFixValidation.reason)) ||
-                ((hasReScanFailure || scanUnavailable) && reScanVerification.reason) || outcomeEvaluation.blockingReasons.join('; '))
+                ((hasReScanFailure || scanUnavailable) && reScanVerification.reason) ||
+                (derivedFailedStage === 8 && securityReview.rating === 'FAIL' && !stageSuppressionDetected && securityReview.summary) ||
+                outcomeEvaluation.blockingReasons.join('; '))
             : null;
 
         onProgress({
@@ -2949,7 +2971,7 @@ Return a JSON object with EXACTLY these keys:
                     Test_Status: toLegacyCsvTestDisplay(outcomeEvaluation.testOutcome),
                     Regression_Status: regressionStatus,
                     Final_Validation_Status: outcomeEvaluation.legacyFinalValidationStatus,
-                    Final_Confidence_Score: evidenceChecklist.completionSummary,
+                    Final_Confidence_Score: String(evidenceChecklist.confidenceScore ?? ''),
                     Remediation_Report: path.basename(failedReportPath)
                 });
             }
@@ -3043,8 +3065,8 @@ Return a JSON object with EXACTLY these keys:
         if (!isFinalApproved) {
             log('FINAL_GATE', `STOP: Workflow reached Final Human Review Gate (Stage 8) [Outcome:${outcomeEvaluation.finalValidationOutcome}].`);
             currentState.publicationPlan = this.publicationService?.prepare({
-                repositoryPath: resolvedRepositoryPath || repoField, runId, vulnerabilityId: finding.Vulnerability_ID, proposedDiffSha256
-            }) || { status: 'NOT_CONFIGURED', reason: 'GitHub publication is not configured. Final approval closes local evidence only.' };
+                repositoryPath: resolvedRepositoryPath || repoField, selectedBase: isolatedWorkspace.upstreamBranch, runId, vulnerabilityId: finding.Vulnerability_ID, proposedDiffSha256
+            }) || { status: 'NOT_CONFIGURED', reason: 'Pull request publication is not configured. Final approval closes local evidence only.' };
             this.saveRunState(finding.Vulnerability_ID, currentState);
             chainEvents.push({
                 timestamp: new Date().toISOString(),
@@ -3062,7 +3084,7 @@ Return a JSON object with EXACTLY these keys:
                     Test_Status: toLegacyCsvTestDisplay(outcomeEvaluation.testOutcome),
                     Regression_Status: regressionStatus,
                     Final_Validation_Status: outcomeEvaluation.legacyFinalValidationStatus,
-                    Final_Confidence_Score: evidenceChecklist.completionSummary
+                    Final_Confidence_Score: String(evidenceChecklist.confidenceScore ?? '')
                 });
             }
 
@@ -3146,28 +3168,30 @@ Return a JSON object with EXACTLY these keys:
         onProgress({ type: 'STAGE_START', stageId: 'manual-validations', stageNumber: 9, validationOutcome: outcomeEvaluation.finalValidationOutcome });
         log('DOCUMENTATION', 'Finalizing evidence and executing only the publication plan explicitly authorized at Stage 8.');
         if (options.publishPullRequest === true) {
-            if (!this.publicationService || existingState?.publicationPlan?.status !== 'READY') throw new Error('GitHub publication requires a reviewed publication plan.');
+            if (!this.publicationService || existingState?.publicationPlan?.status !== 'READY') throw new Error('Publication requires a reviewed pull request plan.');
             try {
                 currentState.publicationResult = await this.publicationService.publish({
                     plan: existingState.publicationPlan, worktreeDir: isolatedWorkspace.worktreeDir,
                     approvedFiles: approvedFilePaths, patchDiff, finalApproved: true, runId,
                     expectedHead: isolatedWorkspace.baseCommitSha,
                     expectedFiles: { [targetRelPath]: currentState.expectedPostApplySha256 },
-                    commitTitle: `Remediate ${finding.Vulnerability_ID}`,
+                    commitTitle: options.publicationTitle || `Remediate ${finding.Vulnerability_ID}`,
                     summary: `Remediates ${finding.Vulnerability_ID}.\n\nValidated diff SHA-256: ${proposedDiffSha256}\n\n${postFixValidation.summary}\n\nScanner: ${reScanVerification?.machineStatus || reScanVerification?.status || 'NOT_VERIFIED'}.\n\nFinal human sign-off recorded for run ${runId}.`
                 });
             } catch (error) {
-                error.failureCategory = 'GITHUB_PUBLICATION_FAILED';
+                error.failureCategory = existingState.publicationPlan.provider === 'azure' ? 'AZURE_PUBLICATION_FAILED' : 'GITHUB_PUBLICATION_FAILED';
                 throw error;
             }
-            chainEvents.push({ timestamp: now(), stage: 'PUBLICATION', eventType: 'GITHUB_PR_CREATED', payload: currentState.publicationResult });
-            log('PUBLICATION', `GitHub draft pull request created: ${currentState.publicationResult.url}`);
+            chainEvents.push({ timestamp: now(), stage: 'PUBLICATION',
+                eventType: existingState.publicationPlan.provider === 'azure' ? 'AZURE_PR_CREATED' : 'GITHUB_PR_CREATED',
+                payload: currentState.publicationResult });
+            log('PUBLICATION', `Published pull request: ${currentState.publicationResult.url}`);
         } else if (options.closeLocally === true) {
             currentState.publicationResult = { status: 'LOCAL_ONLY', reason: 'Final reviewer chose to retain the verified remediation in the local isolated worktree.',
                 worktreePath: isolatedWorkspace.worktreeDir };
             chainEvents.push({ timestamp: now(), stage: 'PUBLICATION', eventType: 'LOCAL_CLOSURE_SELECTED' });
         } else {
-            currentState.publicationResult = { status: 'NOT_CONFIGURED', reason: existingState?.publicationPlan?.reason || 'No reviewed GitHub publication plan exists; no remote action performed.' };
+            currentState.publicationResult = { status: 'NOT_CONFIGURED', reason: existingState?.publicationPlan?.reason || 'No reviewed pull request plan exists; no remote action performed.' };
         }
         evidenceContext.publication = currentState.publicationResult;
 
@@ -3195,7 +3219,7 @@ Return a JSON object with EXACTLY these keys:
                 Severity: governance ? governance.originalScannerSeverity : finding.Severity,
                 Remediation_Status: finalRemediationStatus,
                 Final_Validation_Status: outcomeEvaluation.legacyFinalValidationStatus,
-                Final_Confidence_Score: evidenceChecklist.completionSummary,
+                Final_Confidence_Score: String(evidenceChecklist.confidenceScore ?? ''),
                 Test_Status: toLegacyCsvTestDisplay(outcomeEvaluation.testOutcome),
                 Regression_Status: regressionStatus,
                 Files_Changed: postTestScope.filesChanged.join('; ') || targetRelPath,
@@ -3353,6 +3377,7 @@ Return a JSON object with EXACTLY these keys:
                 executionMode: this.executionMode,
                 localOutcome: this.isLocalDevelopment ? (prerequisiteBlocked ? 'BLOCKED' : 'FAILED') : undefined,
                 ...prev,
+                providerRequests: [...priorRequests, ...requests],
                 provider,
                 runId,
                 attemptId,
@@ -3782,6 +3807,7 @@ function generateMarkdownReport(finding, classification, rca, baselineValidation
             lines.push(`- **Final Review Status**: **${checklist.finalReviewStatus}**`);
             lines.push(`- **Recommendation**: \`${checklist.recommendation}\``);
             lines.push(`- **Evidence Completeness**: **${checklist.completionSummary}** (Failed: ${checklist.failedCount}, Missing: ${checklist.missingCount}, N/A: ${checklist.notApplicableCount})`);
+            lines.push(`- **Validation Confidence**: **${checklist.confidenceScore == null ? 'Unavailable' : checklist.confidenceScore + '%'}**. Confidence measures the applicable checks passed for this patch. Review the check results and any remaining manual controls before use.`);
         }
         if (securityReview) {
             lines.push(`- **Security Audit Rating**: **${securityReview.rating || 'NOT_VERIFIED'}**`);

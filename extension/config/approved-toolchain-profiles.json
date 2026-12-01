@@ -135,7 +135,7 @@
         "/p:NuGetPackageRoot=/sandbox-cache/nuget/"
       ],
       "runtimeLimits": {
-        "timeoutMs": 120000,
+        "timeoutMs": 300000,
         "memoryMb": 2048,
         "cpus": 2,
         "pidsLimit": 128
@@ -147,7 +147,7 @@
         "/sandbox-out/roslyn.sarif"
       ],
       "profileVersion": "1.0.0",
-      "profileSha256": "82341ef924766693de1e3b8eaac0233ae983cbe7908e2735a2188c898ad1b4dc",
+      "profileSha256": "cbc3df8d494270f9bc60eea3386b28404e8fb0287b11ec111f48ca418c8edda9",
       "digestStatus": "TEMPLATE_PLACEHOLDER"
     },
     {
@@ -268,7 +268,7 @@
         "/p:NuGetPackageRoot=/sandbox-cache/nuget/"
       ],
       "runtimeLimits": {
-        "timeoutMs": 120000,
+        "timeoutMs": 300000,
         "memoryMb": 2048,
         "cpus": 2,
         "pidsLimit": 128
@@ -280,7 +280,7 @@
         "/sandbox-out/roslyn.sarif"
       ],
       "profileVersion": "1.0.0",
-      "profileSha256": "8d2555931d51f0fb78784c3b67915a6163473b2a9a190b9709af9fac248244fa",
+      "profileSha256": "303292c219f32b66714ac1dabff605951342267016d39447fcf342aa5e8c89c3",
       "digestStatus": "VERIFIED_IMAGE_DIGEST"
     },
     {
@@ -497,7 +497,7 @@
         "/p:NuGetPackageRoot=/sandbox-cache/nuget/"
       ],
       "runtimeLimits": {
-        "timeoutMs": 120000,
+        "timeoutMs": 300000,
         "memoryMb": 2048,
         "cpus": 2,
         "pidsLimit": 128
@@ -509,7 +509,7 @@
         "/sandbox-out/roslyn.sarif"
       ],
       "profileVersion": "1.0.0",
-      "profileSha256": "88cce17ab76599bc90c6727f609754522b591b3b36a9b875238f2c49921a31b3",
+      "profileSha256": "191f8a21afe092649f22de564880a91d82bcf70e27af4cc4710f50bc9a283259",
       "digestStatus": "VERIFIED_IMAGE_DIGEST"
     }
   ]

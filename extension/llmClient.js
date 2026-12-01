@@ -35,7 +35,7 @@ class LlmClient {
     /**
      * Returns list of available GitHub Copilot models from vscode.lm
      */
-    async getAvailableModels() {
+    async getAvailableModels({ model } = {}) {
         const available = [];
 
         if (vscode && vscode.lm && typeof vscode.lm.selectChatModels === 'function') {
@@ -64,13 +64,12 @@ class LlmClient {
             }
         }
 
-        return available;
+        return model ? available.filter(candidate => candidate.id === model) : available;
     }
 
     /**
      * Executes a prompt with GitHub Copilot and returns the full text response
-     * Prioritizes GPT-4o and GPT-4o-mini (available in GitHub Student Developer Pack)
-     * with automatic fallback if an unentitled model is encountered.
+     * Uses the selected model or falls back between available models in automatic mode.
      * @param {string} prompt Text prompt to execute
      * @param {object} options { onChunk: (text) => void, cancellationToken, systemPrompt?: string }
      * @returns {Promise<string>} Full response text
@@ -92,9 +91,10 @@ class LlmClient {
             runId: options.runId
         });
 
-        const models = await this.getAvailableModels();
+        const models = await this.getAvailableModels({ model: options.model });
 
         if (models.length === 0) {
+            if (options.model) throw new Error(`Selected GitHub Copilot model "${options.model}" is unavailable.`);
             throw new Error(
                 'GitHub Copilot is required: No active GitHub Copilot language model was found.\n' +
                 'Please ensure GitHub Copilot is installed, enabled, and signed in to VS Code.\n' +
@@ -136,6 +136,9 @@ class LlmClient {
 
         let lastError = null;
         for (const selectedModel of sortedModels) {
+            const started = Date.now();
+            let completed = false;
+            let usage;
             try {
                 this.lastUsedModel = selectedModel.name || selectedModel.id;
                 const chatResponse = await selectedModel.instance.sendRequest(messages, {}, cancellationToken);
@@ -148,10 +151,27 @@ class LlmClient {
                     }
                 }
 
+                completed = true;
+                if (options.onModelRequest && typeof selectedModel.instance.countTokens === 'function') {
+                    try {
+                        const counts = await Promise.all([
+                            ...messages.map(message => selectedModel.instance.countTokens(message, cancellationToken)),
+                            selectedModel.instance.countTokens(fullText, cancellationToken)
+                        ]);
+                        if (counts.every(count => Number.isSafeInteger(count) && count >= 0)) {
+                            const output = counts.pop();
+                            usage = { prompt_tokens: counts.reduce((total, count) => total + count, 0), completion_tokens: output };
+                        }
+                    } catch { /* Token estimates may be unavailable for an otherwise successful request. */ }
+                }
                 return fullText;
             } catch (err) {
                 lastError = err;
-                console.warn(`[LlmClient] Model '${selectedModel.name || selectedModel.id}' failed: ${err.message}. Trying next available model...`);
+                console.warn(`[LlmClient] Model '${selectedModel.name || selectedModel.id}' failed: ${err.message}`);
+                if (cancellationToken?.isCancellationRequested) throw err;
+            } finally {
+                options.onModelRequest?.({ operation: options.operation, model: selectedModel.id, provider: 'copilot',
+                    durationMs: Date.now() - started, completed, ...(usage ? { usage, usageSource: 'estimated' } : {}) });
             }
         }
 

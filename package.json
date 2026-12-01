@@ -94,6 +94,10 @@
             "description": "Grant Stage 4 Human Approval to apply patch and run Bench Tests"
           },
           {
+            "name": "status",
+            "description": "Show the latest saved remediation run for a finding"
+          },
+          {
             "name": "final-approve",
             "description": "Grant Stage 6 Final Approval and Sign-off"
           }
@@ -111,6 +115,14 @@
           "scope": "machine",
           "default": [],
           "description": "User-approved canonical repository paths classified for source sharing with api.openai.com. Every inference request also requires consent."
+        },
+        "gcac.aiScan.ollamaTimeoutSeconds": {
+          "type": "integer",
+          "default": 300,
+          "minimum": 30,
+          "maximum": 1800,
+          "scope": "machine",
+          "description": "Maximum seconds per Ollama generation request during an AI-assisted repository scan."
         },
         "gcac.externalRepositoryAccess": {
           "type": "array",

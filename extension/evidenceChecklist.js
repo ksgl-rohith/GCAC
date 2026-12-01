@@ -87,7 +87,7 @@ function detectSecretManagerExternalization(patchDiff = '', sourceCode = '') {
 
 /**
  * Computes a deterministic, evidence-based reviewer verification checklist.
- * Eliminates arbitrary numeric confidence scores in favor of explicit PASS / FAIL / MISSING / NOT_APPLICABLE checks.
+ * Confidence measures passed evidence checks across the applicable checklist.
  */
 function buildEvidenceChecklist(params = {}) {
     const {
@@ -393,6 +393,7 @@ function buildEvidenceChecklist(params = {}) {
         missingCount,
         notApplicableCount,
         totalApplicable,
+        confidenceScore: integrityTampered || !totalApplicable ? null : Math.floor(100 * passedCount / totalApplicable),
         passedCheckIds: passedChecks.map(c => c.id),
         failedCheckIds: failedChecks.map(c => c.id),
         missingCheckIds: missingChecks.map(c => c.id),

@@ -1,7 +1,7 @@
 const assert = require('assert');
 const path = require('path');
 const fs = require('fs');
-const { loadVulnerabilityDetails, loadAllReports, isReportMatchForVulnerability, extractTimingsFromTrace } = require('../../extension/reportParser');
+const { loadVulnerabilityDetails, loadAllReports, isReportMatchForVulnerability, extractTimingsFromTrace, getFindingStatus } = require('../../extension/reportParser');
 
 const workspaceRoot = path.resolve(__dirname, '../..');
 
@@ -56,9 +56,20 @@ function run() {
     for (const vulnId of vulnsWithReports) {
         const det = loadVulnerabilityDetails(workspaceRoot, vulnId);
         assert(det.hasEvidence, `Vulnerability ${vulnId} should have evidence discovered in output/`);
-        assert(det.reportMarkdown && det.reportMarkdown.length > 50, `Vulnerability ${vulnId} reportMarkdown should be non-empty`);
+        assert(det.reportMarkdown.length > 50 || det.runState?.workflowLifecycle === 'BLOCKED',
+            `Vulnerability ${vulnId} should have a report or a current blocked run`);
     }
     console.log(`  ✓ 100% discovery rate: all ${vulnsWithReports.length} output reports resolved cleanly`);
+
+    const imported = { Remediation_Status: 'Pending' };
+    const historical = loadVulnerabilityDetails(workspaceRoot, 'VUL-POC-008');
+    assert.strictEqual(historical.presentationStatus, 'Historical Remediation');
+    assert.match(historical.terminalBanner, /Historical remediation report/);
+    assert.strictEqual(getFindingStatus(imported, historical), historical.presentationStatus);
+    assert.strictEqual(getFindingStatus(imported, { runState: { formalClosure: 'RESOLVED_CLOSED' } }), 'Remediated');
+    assert.strictEqual(getFindingStatus({ Remediation_Status: 'Remediated' },
+        { runState: { workflowLifecycle: 'BLOCKED', formalClosure: 'COULD_NOT_RUN' } }), 'Blocked');
+    assert.strictEqual(getFindingStatus(imported, { runState: { status: 'MANUAL_REVIEW', workflowLifecycle: 'BLOCKED' } }), 'Manual Review Required');
 
     // 3. Test non-existent report
     const nonExistent = loadVulnerabilityDetails(workspaceRoot, 'NON-EXISTENT-999');

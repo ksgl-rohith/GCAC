@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { OsvScanner } = require('../../extension/scanning/adapters/osv');
-const { CandidateScanner } = require('../../extension/scanning/adapters/aiCandidate');
+const { AssistedScanner } = require('../../extension/scanning/adapters/aiAssisted');
 const { FindingsStore } = require('../../extension/scanning/findingsStore');
 
 function fixture(t) {
@@ -47,12 +47,12 @@ test('OSV submits only approved npm coordinates, preserves severity and disclose
     });
     assert.equal((await unavailable.scan(dir, dir, { approvePackages: () => true })).status, 'Unavailable');
     fs.unlinkSync(path.join(dir, 'package-lock.json'));
-    assert.equal((await adapter.scan(dir, dir, {})).status, 'Unavailable');
+    assert.equal((await adapter.scan(dir, dir, {})).status, 'No Scannable Inputs');
 });
-test('AI review binds candidate evidence to the selected source and rejects stale results', async (t) => {
+test('AI review binds findings to repository source and rejects stale results', async (t) => {
     const dir = fixture(t);
     const file = path.join(dir, 'example.js');
-    fs.writeFileSync(file, 'element.innerHTML = input;');
+    fs.writeFileSync(file, '\uFEFFelement.innerHTML = input;');
     const record = {
         found: true,
         line: 1,
@@ -61,21 +61,21 @@ test('AI review binds candidate evidence to the selected source and rejects stal
         limitations: 'Caller validation unknown.'
     };
     let mutate = false;
-    const selectCandidateContext = () => ({
-        file,
-        start: 1,
-        end: 1,
+    const approveRepositoryScan = () => ({
         provider: 'ollama',
         model: 'fixture',
         client: {
-            generateJson() {
+            generateJson(prompt, context) {
+                assert.match(prompt, /JSON object/);
+                assert.equal(context.sourceCode, 'element.innerHTML = input;');
                 if (mutate) fs.appendFileSync(file, '\n');
-                return record;
+                return { findings: [record] };
             }
         }
     });
-    const adapter = new CandidateScanner();
-    const result = await adapter.scan(dir, dir, { selectCandidateContext, scanId: 'fixture' });
+    const adapter = new AssistedScanner();
+    const result = await adapter.scan(dir, dir, { approveRepositoryScan, scanId: 'fixture' });
+    assert.equal(result.status, 'Completed');
     const [candidate] = result.findings;
     assert.equal(candidate.classificationType, 'AI_CANDIDATE');
     assert.equal(candidate.rawSourceReference.model, 'fixture');
@@ -84,5 +84,9 @@ test('AI review binds candidate evidence to the selected source and rejects stal
     store.ingestScanFindings([candidate, { ...candidate, scannerId: 'independent' }], 'fixture');
     assert.equal(store.loadFindings().length, 2);
     mutate = true;
-    await assert.rejects(adapter.scan(dir, dir, { selectCandidateContext }), /changed/);
+    const stale = await adapter.scan(dir, dir, { approveRepositoryScan });
+    assert.equal(stale.status, 'Failed');
+    assert.match(stale.errors[0], /Source changed during scan/);
+    assert.equal(stale.findings.length, 0);
+    assert.match(stale.warnings[0], /example\.js/);
 });

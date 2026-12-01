@@ -78,7 +78,8 @@ function inferVulnerabilityType(finding = {}) {
  * Evaluates the lowest-risk legitimate remediation strategy using the 5-tier
  * Remediation Preference Ladder as a structured governance decision framework.
  */
-function evaluateRemediationStrategy({ finding = {}, sourceCode = '', ownershipClassification = null, hasApprovedUpgradeTarget = null, localDevelopment = false, cryptoMigrationContract = null } = {}) {
+function evaluateRemediationStrategy({ finding = {}, sourceCode = '', ownershipClassification = null, hasApprovedUpgradeTarget = null,
+    localDevelopment = false, cryptoMigrationContract = null, upstreamDependencyProject = null } = {}) {
     const vulnType = inferVulnerabilityType(finding);
     const loc = String(finding.Location_Path || 'unknown');
     const isManifest = /\.(?:csproj|json|xml|gradle)$/i.test(loc) && (loc.endsWith('.csproj') || loc.endsWith('pom.xml') || loc.endsWith('package.json'));
@@ -134,7 +135,7 @@ function evaluateRemediationStrategy({ finding = {}, sourceCode = '', ownershipC
 
     // Evaluate Tier 2: Supported Framework / Runtime Upgrade
     const mentionsFrameworkUpgrade = combinedText.includes('targetframework') || combinedText.includes('spring-boot-starter-parent') || combinedText.includes('runtime upgrade');
-    if (!selectedTier && mentionsFrameworkUpgrade && hasFixedVersion && ownership.editable) {
+    if (!selectedTier && mentionsFrameworkUpgrade && hasFixedVersion && ownership.editable && !upstreamDependencyProject) {
         alternativesEvaluated.push({
             tier: REMEDIATION_LADDER[1],
             feasible: true,
@@ -154,7 +155,14 @@ function evaluateRemediationStrategy({ finding = {}, sourceCode = '', ownershipC
 
     // Evaluate Tier 3: Existing Dependency Upgrade
     if (!selectedTier && vulnType === VULNERABILITY_TYPES.DEPENDENCY_VULNERABILITY) {
-        if (hasFixedVersion && ownership.editable && ownership.tier === OWNERSHIP_TIER.APPLICATION_AUTHORED) {
+        if (upstreamDependencyProject) {
+            blockingReason = `A referenced project, ${upstreamDependencyProject}, directly declares the vulnerable package and version. Start with the finding for that project, then re-scan the dependent projects.`;
+            alternativesEvaluated.push({ tier: REMEDIATION_LADDER[2], feasible: false, suitable: false, reason: blockingReason });
+            selectedTier = REMEDIATION_LADDER[4];
+            requiresManualReview = true;
+            automatedExecutionAllowed = false;
+            recommendedStrategy = `Review and upgrade the declaration in '${upstreamDependencyProject}'.`;
+        } else if (hasFixedVersion && ownership.editable && ownership.tier === OWNERSHIP_TIER.APPLICATION_AUTHORED) {
             alternativesEvaluated.push({
                 tier: REMEDIATION_LADDER[2],
                 feasible: true,
@@ -246,13 +254,15 @@ function evaluateRemediationStrategy({ finding = {}, sourceCode = '', ownershipC
             suitable: true,
             reason: blockingReason
         });
-    } else {
+    } else if (automatedExecutionAllowed) {
         alternativesEvaluated.push({
             tier: REMEDIATION_LADDER[4],
             feasible: true,
             suitable: false,
             reason: 'Not required because a lower-risk automated tier is safe and sufficient.'
         });
+    } else {
+        alternativesEvaluated.push({ tier: REMEDIATION_LADDER[4], feasible: true, suitable: true, reason: blockingReason });
     }
 
     return {
