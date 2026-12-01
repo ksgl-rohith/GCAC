@@ -1,0 +1,47 @@
+:root {
+    color-scheme: light dark;
+    font-family: "Segoe UI", system-ui, sans-serif;
+}
+
+body {
+    margin: 0;
+    color: var(--text-primary-color, CanvasText);
+    background: var(--background-color, Canvas);
+}
+
+main {
+    max-width: 48rem;
+    padding: 2rem;
+}
+
+form {
+    display: grid;
+    gap: .55rem;
+    max-width: 24rem;
+    margin-top: 1.5rem;
+}
+
+input, button {
+    font: inherit;
+    padding: .5rem .75rem;
+    border: 1px solid var(--border-subtle-color, GrayText);
+    border-radius: 4px;
+}
+
+input {
+    margin-bottom: .6rem;
+}
+
+button {
+    justify-self: start;
+    background: #005a9e;
+    color: #fff;
+}
+
+button:disabled {
+    opacity: .55;
+}
+
+a {
+    color: var(--communication-foreground, LinkText);
+}

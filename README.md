@@ -1,5 +1,7 @@
 # Prototype_GCAS — Agentic AI Vulnerability Remediation Platform
 
+**Using Azure DevOps Services?** See the [GCAC Azure DevOps pilot](azure-devops/README.md) for Boards intake, pipeline verification, and approval before Azure Repos PR publication.
+
 **Using GCAC in VS Code?** Start with the [GCAC user manual](docs/SETUP.md) to open the dashboard, choose a model, set up project scanners, and review a fix. The CLI examples below describe the separate .NET prototype. For supported stacks, scan size limits, verification boundaries, and pilot planning, see the [GCAC scope guide](docs/SCOPE.md).
 
 

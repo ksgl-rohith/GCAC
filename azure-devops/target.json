@@ -1,0 +1,5 @@
+{
+  "branch": "refs/heads/main",
+  "solution": "REPLACE_WITH_SOLUTION.sln",
+  "packageFiles": ["Directory.Packages.props"]
+}

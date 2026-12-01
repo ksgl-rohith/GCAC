@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>GCAC Remediation</title>
+    <link rel="stylesheet" href="./hub.css">
+</head>
+<body>
+    <main>
+        <h1>GCAC Remediation</h1>
+        <p>Verify a .NET dependency update attached to an Azure Boards work item as <code>gcac.patch</code>.</p>
+        <form id="finding">
+            <label for="work-item">Azure Boards work item ID</label>
+            <input id="work-item" inputmode="numeric" required pattern="[1-9][0-9]{0,9}">
+            <label for="advisory">NuGet advisory ID</label>
+            <input id="advisory" required placeholder="GHSA-xxxx-xxxx-xxxx">
+            <button id="queue" disabled>Queue verification</button>
+        </form>
+        <p id="status" role="status"></p>
+        <p><a id="work-item-link" target="_blank" rel="noopener" hidden>Open work item</a></p>
+        <p><a id="run-link" target="_blank" rel="noopener" hidden>Open verification run</a></p>
+        <p><a id="history-link" target="_blank" rel="noopener" hidden>View pipeline runs</a></p>
+    </main>
+    <script src="./dist/hub.js"></script>
+</body>
+</html>

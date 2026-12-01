@@ -1,0 +1,15 @@
+{
+  "name": "gcac-azure-devops-hub",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "build": "esbuild hub.js --bundle --outfile=dist/hub.js"
+  },
+  "dependencies": {
+    "azure-devops-extension-api": "5.281.0",
+    "azure-devops-extension-sdk": "4.2.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

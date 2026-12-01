@@ -1,0 +1,29 @@
+{
+  "manifestVersion": 1,
+  "id": "gcac-remediation-hub",
+  "name": "GCAC Remediation",
+  "version": "0.1.0",
+  "publisher": "replace-publisher",
+  "description": "Review Azure Boards findings and run verified dependency remediation in Azure Pipelines.",
+  "categories": ["Azure Repos"],
+  "public": false,
+  "targets": [{ "id": "Microsoft.VisualStudio.Services" }],
+  "scopes": ["vso.work", "vso.build_execute"],
+  "files": [
+    { "path": "index.html", "addressable": true },
+    { "path": "hub.css", "addressable": true },
+    { "path": "config.json", "addressable": true },
+    { "path": "dist/hub.js", "addressable": true }
+  ],
+  "contributions": [
+    {
+      "id": "gcac-remediation",
+      "type": "ms.vss-web.hub",
+      "targets": ["ms.vss-code-web.code-hub-group"],
+      "properties": {
+        "name": "GCAC Remediation",
+        "uri": "index.html"
+      }
+    }
+  ]
+}
